@@ -1,0 +1,332 @@
+diff --git a/src/video_core/CMakeLists.txt b/src/video_core/CMakeLists.txt
+index 867b487..98bca90 100644
+--- a/src/video_core/CMakeLists.txt
++++ b/src/video_core/CMakeLists.txt
+@@ -206,6 +206,7 @@ add_library(video_core STATIC
+     vulkan_common/vulkan_debug_callback.cpp
+     vulkan_common/vulkan_debug_callback.h
+     vulkan_common/vulkan_device.cpp
++    vulkan_common/kirby_test.h
+     vulkan_common/vulkan_device.h
+     vulkan_common/vulkan_instance.cpp
+     vulkan_common/vulkan_instance.h
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index daf474b..eb00c97 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -922,6 +922,10 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
+ 
+     const bool supports_alpha_output = fragment_has_color0_output;
+     const bool alpha_to_one_supported = device.SupportsAlphaToOne();
++    if (key.state.alpha_to_coverage_enabled != 0) {
++        LOG_INFO(Render_Vulkan, "[KirbyTest] alpha to coverage pipeline, samples={}",
++                 static_cast<u32>(MaxwellToVK::MsaaMode(key.state.msaa_mode)));
++    }
+     const VkPipelineMultisampleStateCreateInfo multisample_ci{
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+         .pNext = nullptr,
+@@ -931,7 +935,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
+         .minSampleShading = f32(Settings::values.sample_shading.GetValue()) / 100.0f,
+         .pSampleMask = nullptr,
+         .alphaToCoverageEnable =
+-            supports_alpha_output && key.state.alpha_to_coverage_enabled != 0 ? VK_TRUE : VK_FALSE,
++            SupportsAlphaToCoverage() && key.state.alpha_to_coverage_enabled != 0 ? VK_TRUE
++                                                                                  : VK_FALSE,
+         .alphaToOneEnable = supports_alpha_output && alpha_to_one_supported &&
+                            key.state.alpha_to_one_enabled != 0 ? VK_TRUE : VK_FALSE,
+     };
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+index d113e00..bea3de5 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+@@ -23,6 +23,7 @@
+ #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
+ #include "video_core/renderer_vulkan/vk_texture_cache.h"
+ #include "video_core/renderer_vulkan/vk_update_descriptor.h"
++#include "video_core/vulkan_common/kirby_test.h"
+ #include "video_core/vulkan_common/vulkan_wrapper.h"
+ 
+ import common.thread;
+@@ -89,7 +90,8 @@ public:
+ 
+     bool HasDynamicVertexInput() const noexcept { return key.state.dynamic_vertex_input; }
+     bool SupportsAlphaToCoverage() const noexcept {
+-        return fragment_has_color0_output;
++        return fragment_has_color0_output &&
++               !KirbyTest::IsOn(KirbyTest::Switch::AlphaToCoverage);
+     }
+ 
+     bool SupportsAlphaToOne() const noexcept {
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 8f751e7..ec5cb5d 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -39,6 +39,7 @@
+ #include "video_core/shader_environment.h"
+ #include "video_core/shader_notify.h"
+ #include "video_core/surface.h"
++#include "video_core/vulkan_common/kirby_test.h"
+ #include "video_core/vulkan_common/vulkan_device.h"
+ #include "video_core/vulkan_common/vulkan_wrapper.h"
+ #include "video_core/gpu_logging/gpu_logging.h"
+@@ -499,6 +500,29 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
+     };
+     host_info.ApplyDescriptorLimitPolicy();
+ 
++    if (KirbyTest::IsOn(KirbyTest::Switch::FloatMath)) {
++        profile.ignore_nan_fp_comparisons = true;
++        profile.support_float_controls = false;
++        profile.support_fp16_signed_zero_nan_preserve = false;
++        profile.support_fp32_signed_zero_nan_preserve = false;
++        profile.support_fp64_signed_zero_nan_preserve = false;
++    }
++    if (KirbyTest::IsOn(KirbyTest::Switch::IntegerAndMemory)) {
++        profile.has_broken_signed_operations = true;
++        profile.support_descriptor_aliasing = false;
++    }
++    if (KirbyTest::IsOn(KirbyTest::Switch::Discard)) {
++        profile.support_demote_to_helper_invocation = false;
++    }
++    LOG_INFO(Render_Vulkan,
++             "[KirbyTest] build 1, switches: sync={} float={} int={} discard={} a2c={} resolve={}",
++             KirbyTest::IsOn(KirbyTest::Switch::FullSync),
++             KirbyTest::IsOn(KirbyTest::Switch::FloatMath),
++             KirbyTest::IsOn(KirbyTest::Switch::IntegerAndMemory),
++             KirbyTest::IsOn(KirbyTest::Switch::Discard),
++             KirbyTest::IsOn(KirbyTest::Switch::AlphaToCoverage),
++             KirbyTest::IsOn(KirbyTest::Switch::ShaderResolve));
++
+     if (device.GetMaxVertexInputAttributes() < Maxwell::NumVertexAttributes) {
+         LOG_WARNING(Render_Vulkan, "maxVertexInputAttributes is too low: {} < {}",
+                     device.GetMaxVertexInputAttributes(), Maxwell::NumVertexAttributes);
+diff --git a/src/video_core/renderer_vulkan/vk_texture_cache.cpp b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
+index 759a68c..da05433 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
+@@ -8,7 +8,9 @@
+ #include <limits>
+ #include <array>
+ #include <optional>
++#include <set>
+ #include <span>
++#include <string>
+ #include <memory>
+ #include <utility>
+ #include <vector>
+@@ -30,6 +32,7 @@
+ #include "video_core/texture_cache/formatter.h"
+ #include "video_core/texture_cache/samples_helper.h"
+ #include "video_core/texture_cache/util.h"
++#include "video_core/vulkan_common/kirby_test.h"
+ #include "video_core/vulkan_common/vulkan_device.h"
+ #include "video_core/vulkan_common/vulkan_memory_allocator.h"
+ #include "video_core/vulkan_common/vulkan_wrapper.h"
+@@ -57,6 +60,18 @@ using VideoCore::Surface::IsPixelFormatSRGB;
+ using VideoCore::Surface::SurfaceType;
+ 
+ namespace {
++// Returns true the first time a message is seen. Only called from the GPU thread.
++[[nodiscard]] bool KirbyTestIsNew(const std::string& message) {
++    static std::set<std::string> seen;
++    return seen.size() < 400 && seen.insert(message).second;
++}
++
++void KirbyTestLog(const std::string& message) {
++    if (KirbyTestIsNew(message)) {
++        LOG_INFO(Render_Vulkan, "[KirbyTest] {}", message);
++    }
++}
++
+ constexpr bool ENABLE_MSAA_TILER_RESOLVE = true;
+ constexpr bool ENABLE_MSAA_RESOLVE_CONSUME = true;
+ constexpr bool ENABLE_MSAA_COLOR_DISCARD = true;
+@@ -1202,6 +1217,9 @@ void TextureCacheRuntime::BarrierFeedbackLoop() {
+ 
+ void TextureCacheRuntime::ReinterpretImage(Image& dst, Image& src,
+                                            std::span<const VideoCommon::ImageCopy> copies) {
++    KirbyTestLog(std::format("reinterpret {} {}x{} -> {} {}x{}", src.info.format,
++                             src.info.size.width, src.info.size.height, dst.info.format,
++                             dst.info.size.width, dst.info.size.height));
+     if (ENABLE_MSAA_RESOLVE_CONSUME) {
+         InvalidateResolveShadow(dst.Handle());
+     }
+@@ -1342,6 +1360,13 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
+     const VkImageAspectFlags aspect_mask = ImageAspectMask(src.format);
+     const bool is_dst_msaa = dst.Samples() != VK_SAMPLE_COUNT_1_BIT;
+     const bool is_src_msaa = src.Samples() != VK_SAMPLE_COUNT_1_BIT;
++    if (is_src_msaa || is_dst_msaa || aspect_mask != VK_IMAGE_ASPECT_COLOR_BIT) {
++        KirbyTestLog(std::format(
++            "blit {} {}x -> {} {}x, {}x{} -> {}x{}", src.format, static_cast<u32>(src.Samples()),
++            dst.format, static_cast<u32>(dst.Samples()), src_region.end.x - src_region.start.x,
++            src_region.end.y - src_region.start.y, dst_region.end.x - dst_region.start.x,
++            dst_region.end.y - dst_region.start.y));
++    }
+     if (aspect_mask != ImageAspectMask(dst.format)) {
+         UNIMPLEMENTED_MSG("Incompatible blit from format {} to {}", src.format, dst.format);
+         return;
+@@ -1397,7 +1422,8 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
+     }
+ 
+     const bool is_resolve = is_src_msaa && !is_dst_msaa;
+-    if (is_resolve && !HaveSameExtent(dst_region, src_region)) {
++    if (is_resolve && (!HaveSameExtent(dst_region, src_region) ||
++                       KirbyTest::IsOn(KirbyTest::Switch::ShaderResolve))) {
+         blit_image_helper.BlitColorMSAA(dst_framebuffer, src, dst_region, src_region);
+         return;
+     }
+@@ -1491,6 +1517,7 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
+ }
+ 
+ void TextureCacheRuntime::ConvertImage(Framebuffer* dst, ImageView& dst_view, ImageView& src_view) {
++    KirbyTestLog(std::format("convert {} -> {}", src_view.format, dst_view.format));
+     if (!dst->RenderPass()) {
+         return;
+     }
+@@ -1733,6 +1760,10 @@ void TextureCacheRuntime::CopyImageMSAA(Image& dst, Image& src,
+                                         std::span<const VideoCommon::ImageCopy> copies) {
+     const bool msaa_to_non_msaa = src.info.num_samples > 1 && dst.info.num_samples == 1;
+     const u32 num_samples = msaa_to_non_msaa ? src.info.num_samples : dst.info.num_samples;
++    KirbyTestLog(std::format("sample copy {} {}x {}x{} -> {} {}x {}x{}", src.info.format,
++                             src.info.num_samples, src.info.size.width, src.info.size.height,
++                             dst.info.format, dst.info.num_samples, dst.info.size.width,
++                             dst.info.size.height));
+     if (ENABLE_MSAA_RESOLVE_CONSUME && msaa_to_non_msaa && copies.size() == 1 &&
+         src.info.format == dst.info.format) {
+         const VideoCommon::ImageCopy& copy = copies.front();
+@@ -1957,6 +1988,13 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
+       original_image(MakeImage(runtime_.device, runtime_.memory_allocator, info,
+                                runtime->ViewFormats(info.format))),
+       aspect_mask(ImageAspectMask(info.format)) {
++    if (info.num_samples > 1 || aspect_mask != VK_IMAGE_ASPECT_COLOR_BIT) {
++        KirbyTestLog(std::format("image {} {}x {}x{}", info.format, info.num_samples,
++                                 info.size.width, info.size.height));
++    } else if (IsPixelFormatASTC(info.format)) {
++        KirbyTestLog(std::format("compressed texture {} native={}", info.format,
++                                 runtime->device.IsOptimalAstcSupported()));
++    }
+     if (IsPixelFormatASTC(info.format) && !runtime->device.IsOptimalAstcSupported()) {
+         switch (Settings::values.accelerate_astc.GetValue()) {
+         case Settings::AstcDecodeMode::Gpu:
+diff --git a/src/video_core/vulkan_common/kirby_test.h b/src/video_core/vulkan_common/kirby_test.h
+new file mode 100644
+index 0000000..0c915a1
+--- /dev/null
++++ b/src/video_core/vulkan_common/kirby_test.h
+@@ -0,0 +1,40 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++#include <cstdlib>
++
++// Diagnostic switches, selected with the EDEN_TEST environment variable.
++// EDEN_TEST holds any number of digits, e.g. "1" or "136". Unset means stock behaviour.
++namespace Vulkan::KirbyTest {
++
++enum class Switch : unsigned {
++    FullSync = 1,         // Full memory barrier around every pipeline barrier
++    FloatMath = 2,        // Ignore NaN comparisons, no SPIR-V float controls (as OpenGL does)
++    IntegerAndMemory = 3, // Work around signed integer ops, no descriptor aliasing (as OpenGL does)
++    Discard = 4,          // Plain discard instead of demote to helper (as OpenGL does)
++    AlphaToCoverage = 5,  // Never enable alpha to coverage
++    ShaderResolve = 6,    // Resolve multisampled color with a shader, not vkCmdResolveImage
++};
++
++[[nodiscard]] inline unsigned ActiveMask() noexcept {
++    static const unsigned mask = [] {
++        unsigned result = 0;
++        if (const char* text = std::getenv("EDEN_TEST")) {
++            for (; *text != '\0'; ++text) {
++                if (*text >= '1' && *text <= '6') {
++                    result |= 1U << static_cast<unsigned>(*text - '0');
++                }
++            }
++        }
++        return result;
++    }();
++    return mask;
++}
++
++[[nodiscard]] inline bool IsOn(Switch which) noexcept {
++    return (ActiveMask() & (1U << static_cast<unsigned>(which))) != 0;
++}
++
++} // namespace Vulkan::KirbyTest
+diff --git a/src/video_core/vulkan_common/vulkan_wrapper.h b/src/video_core/vulkan_common/vulkan_wrapper.h
+index 234b2cd..a74ef48 100644
+--- a/src/video_core/vulkan_common/vulkan_wrapper.h
++++ b/src/video_core/vulkan_common/vulkan_wrapper.h
+@@ -18,6 +18,7 @@
+ #include <vulkan/vulkan_core.h>
+ #include <string>
+ 
++#include "video_core/vulkan_common/kirby_test.h"
+ #include "video_core/vulkan_common/vulkan.h"
+ 
+ #ifdef _MSC_VER
+@@ -1218,6 +1219,43 @@ private:
+ };
+ 
+ class CommandBuffer {
++    // Render passes are recorded and ended on a single thread
++    inline static thread_local bool inside_render_pass = false;
++
++    // With the full sync switch on, surrounds a pipeline barrier with full memory barriers
++    class FullSyncScope {
++    public:
++        explicit FullSyncScope(const CommandBuffer& cmdbuf_) noexcept
++            : cmdbuf{cmdbuf_}, active{KirbyTest::IsOn(KirbyTest::Switch::FullSync) &&
++                                      !inside_render_pass} {
++            Emit();
++        }
++        ~FullSyncScope() {
++            Emit();
++        }
++        FullSyncScope(const FullSyncScope&) = delete;
++        FullSyncScope& operator=(const FullSyncScope&) = delete;
++
++    private:
++        void Emit() const noexcept {
++            if (!active) {
++                return;
++            }
++            static constexpr VkMemoryBarrier barrier{
++                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++                .pNext = nullptr,
++                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
++                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++            };
++            cmdbuf.dld->vkCmdPipelineBarrier(cmdbuf.handle, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0,
++                                             nullptr, 0, nullptr);
++        }
++
++        const CommandBuffer& cmdbuf;
++        bool active;
++    };
++
+ public:
+     CommandBuffer() noexcept = default;
+ 
+@@ -1242,10 +1280,12 @@ public:
+     void BeginRenderPass(const VkRenderPassBeginInfo& renderpass_bi,
+                          VkSubpassContents contents) const noexcept {
+         dld->vkCmdBeginRenderPass(handle, &renderpass_bi, contents);
++        inside_render_pass = true;
+     }
+ 
+     void EndRenderPass() const noexcept {
+         dld->vkCmdEndRenderPass(handle);
++        inside_render_pass = false;
+     }
+ 
+     void BeginQuery(VkQueryPool query_pool, u32 query, VkQueryControlFlags flags) const noexcept {
+@@ -1367,6 +1407,7 @@ public:
+                          VkDependencyFlags dependency_flags, Span<VkMemoryBarrier> memory_barriers,
+                          Span<VkBufferMemoryBarrier> buffer_barriers,
+                          Span<VkImageMemoryBarrier> image_barriers) const noexcept {
++        const FullSyncScope full_sync{*this};
+         static constexpr u32 MaxBarriers = 16;
+         if (dld->vkCmdPipelineBarrier2 && memory_barriers.size() <= MaxBarriers &&
+             buffer_barriers.size() <= MaxBarriers && image_barriers.size() <= MaxBarriers) {
