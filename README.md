@@ -1,3 +1,18 @@
+# Eden Kirby test build 2
+
+Close Eden between runs. Use Vulkan and the same scene and settings. Start with 0 for a baseline. Compare the character edges against open scenery and a wall. No screenshots needed.
+
+| Launcher | Log mask | Experiment |
+|---|---|---|
+| 0 | 0 | Baseline |
+| A | 128 | Use the legacy barrier path in the Vulkan command buffer wrapper |
+| B | 256 | Skip matching single-sample depth + stencil blits |
+| C | 512 | Skip matching single-sample depth-only blits |
+
+B and C intentionally omit rendering work. Other graphics may break or flicker. Use only for a brief comparison, then close Eden. Look for [KirbyTest] diagnostic skipped blit in the log to confirm a hit. Save the log before restarting. The six boolean fields cover only the original tests. Launcher 9 still combines only tests 1–6.
+
+## Original build notes
+
 # Eden test build for the blocky character glitch
 
 An unofficial, modified build of the [Eden](https://git.eden-emu.dev/eden-emu/eden) emulator

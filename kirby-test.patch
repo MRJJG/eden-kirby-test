@@ -88,8 +88,8 @@ index 8f751e7..ec5cb5d 100644
 +        profile.support_demote_to_helper_invocation = false;
 +    }
 +    LOG_INFO(Render_Vulkan,
-+             "[KirbyTest] build 1, switches: sync={} float={} int={} discard={} a2c={} resolve={}",
-+             KirbyTest::IsOn(KirbyTest::Switch::FullSync),
++             "[KirbyTest] build 2, mask={}, switches: sync={} float={} int={} discard={} a2c={} resolve={}",
++             KirbyTest::ActiveMask(), KirbyTest::IsOn(KirbyTest::Switch::FullSync),
 +             KirbyTest::IsOn(KirbyTest::Switch::FloatMath),
 +             KirbyTest::IsOn(KirbyTest::Switch::IntegerAndMemory),
 +             KirbyTest::IsOn(KirbyTest::Switch::Discard),
@@ -150,7 +150,7 @@ index 759a68c..da05433 100644
      if (ENABLE_MSAA_RESOLVE_CONSUME) {
          InvalidateResolveShadow(dst.Handle());
      }
-@@ -1342,6 +1360,13 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
+@@ -1342,6 +1360,22 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
      const VkImageAspectFlags aspect_mask = ImageAspectMask(src.format);
      const bool is_dst_msaa = dst.Samples() != VK_SAMPLE_COUNT_1_BIT;
      const bool is_src_msaa = src.Samples() != VK_SAMPLE_COUNT_1_BIT;
@@ -161,10 +161,19 @@ index 759a68c..da05433 100644
 +            src_region.end.y - src_region.start.y, dst_region.end.x - dst_region.start.x,
 +            dst_region.end.y - dst_region.start.y));
 +    }
++    const bool combined = aspect_mask == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
++    const bool skip = (combined && KirbyTest::IsOn(KirbyTest::Switch::SkipCombined)) ||
++                      (aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT &&
++                       KirbyTest::IsOn(KirbyTest::Switch::SkipDepth));
++    if (skip && !is_src_msaa && !is_dst_msaa && src.format == dst.format &&
++        HaveSameExtent(dst_region, src_region)) {
++        KirbyTestLog(std::format("diagnostic skipped blit {}", src.format));
++        return;
++    }
      if (aspect_mask != ImageAspectMask(dst.format)) {
          UNIMPLEMENTED_MSG("Incompatible blit from format {} to {}", src.format, dst.format);
          return;
-@@ -1397,7 +1422,8 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
+@@ -1397,7 +1431,8 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
      }
  
      const bool is_resolve = is_src_msaa && !is_dst_msaa;
@@ -174,7 +183,7 @@ index 759a68c..da05433 100644
          blit_image_helper.BlitColorMSAA(dst_framebuffer, src, dst_region, src_region);
          return;
      }
-@@ -1491,6 +1517,7 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
+@@ -1491,6 +1526,7 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
  }
  
  void TextureCacheRuntime::ConvertImage(Framebuffer* dst, ImageView& dst_view, ImageView& src_view) {
@@ -182,7 +191,7 @@ index 759a68c..da05433 100644
      if (!dst->RenderPass()) {
          return;
      }
-@@ -1733,6 +1760,10 @@ void TextureCacheRuntime::CopyImageMSAA(Image& dst, Image& src,
+@@ -1733,6 +1769,10 @@ void TextureCacheRuntime::CopyImageMSAA(Image& dst, Image& src,
                                          std::span<const VideoCommon::ImageCopy> copies) {
      const bool msaa_to_non_msaa = src.info.num_samples > 1 && dst.info.num_samples == 1;
      const u32 num_samples = msaa_to_non_msaa ? src.info.num_samples : dst.info.num_samples;
@@ -193,7 +202,7 @@ index 759a68c..da05433 100644
      if (ENABLE_MSAA_RESOLVE_CONSUME && msaa_to_non_msaa && copies.size() == 1 &&
          src.info.format == dst.info.format) {
          const VideoCommon::ImageCopy& copy = copies.front();
-@@ -1957,6 +1988,13 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
+@@ -1957,6 +1997,13 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
        original_image(MakeImage(runtime_.device, runtime_.memory_allocator, info,
                                 runtime->ViewFormats(info.format))),
        aspect_mask(ImageAspectMask(info.format)) {
@@ -212,7 +221,7 @@ new file mode 100644
 index 0000000..0c915a1
 --- /dev/null
 +++ b/src/video_core/vulkan_common/kirby_test.h
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,43 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -230,6 +239,9 @@ index 0000000..0c915a1
 +    IntegerAndMemory = 3, // Work around signed integer ops, no descriptor aliasing (as OpenGL does)
 +    Discard = 4,          // Plain discard instead of demote to helper (as OpenGL does)
 +    AlphaToCoverage = 5,  // Never enable alpha to coverage
++    LegacyBarrier = 7,
++    SkipCombined = 8,
++    SkipDepth = 9,
 +    ShaderResolve = 6,    // Resolve multisampled color with a shader, not vkCmdResolveImage
 +};
 +
@@ -238,7 +250,7 @@ index 0000000..0c915a1
 +        unsigned result = 0;
 +        if (const char* text = std::getenv("EDEN_TEST")) {
 +            for (; *text != '\0'; ++text) {
-+                if (*text >= '1' && *text <= '6') {
++                if (*text >= '1' && *text <= '9') {
 +                    result |= 1U << static_cast<unsigned>(*text - '0');
 +                }
 +            }
@@ -322,11 +334,13 @@ index 234b2cd..a74ef48 100644
      }
  
      void BeginQuery(VkQueryPool query_pool, u32 query, VkQueryControlFlags flags) const noexcept {
-@@ -1367,6 +1407,7 @@ public:
+@@ -1367,6 +1407,8 @@ public:
                           VkDependencyFlags dependency_flags, Span<VkMemoryBarrier> memory_barriers,
                           Span<VkBufferMemoryBarrier> buffer_barriers,
                           Span<VkImageMemoryBarrier> image_barriers) const noexcept {
 +        const FullSyncScope full_sync{*this};
          static constexpr u32 MaxBarriers = 16;
-         if (dld->vkCmdPipelineBarrier2 && memory_barriers.size() <= MaxBarriers &&
+-        if (dld->vkCmdPipelineBarrier2 && memory_barriers.size() <= MaxBarriers &&
++        if (!KirbyTest::IsOn(KirbyTest::Switch::LegacyBarrier) &&
++            dld->vkCmdPipelineBarrier2 && memory_barriers.size() <= MaxBarriers &&
              buffer_barriers.size() <= MaxBarriers && image_barriers.size() <= MaxBarriers) {
