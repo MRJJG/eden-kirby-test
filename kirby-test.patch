@@ -210,7 +210,7 @@ index d113e00..ef967c9 100644
      bool uses_attribute_handle{};
      bool fragment_has_color0_output{};
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index 8f751e7..6903088 100644
+index 8f751e7..054f749 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 @@ -5,11 +5,14 @@
@@ -258,7 +258,7 @@ index 8f751e7..6903088 100644
 +        profile.support_demote_to_helper_invocation = false;
 +    }
 +    LOG_INFO(Render_Vulkan,
-+             "[KirbyTest] build 6, mask={}, switches: sync={} float={} int={} discard={} a2c={} resolve={}",
++             "[KirbyTest] build 7, mask={}, switches: sync={} float={} int={} discard={} a2c={} resolve={}",
 +             KirbyTest::ActiveMask(), KirbyTest::IsOn(KirbyTest::Switch::FullSync),
 +             KirbyTest::IsOn(KirbyTest::Switch::FloatMath),
 +             KirbyTest::IsOn(KirbyTest::Switch::IntegerAndMemory),
@@ -447,7 +447,7 @@ index 8f751e7..6903088 100644
  
      } catch (const std::ios_base::failure& e) {
 diff --git a/src/video_core/renderer_vulkan/vk_texture_cache.cpp b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
-index 759a68c..5eb6f29 100644
+index 759a68c..511adc6 100644
 --- a/src/video_core/renderer_vulkan/vk_texture_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
 @@ -8,7 +8,9 @@
@@ -533,7 +533,34 @@ index 759a68c..5eb6f29 100644
      if (aspect_mask != ImageAspectMask(dst.format)) {
          UNIMPLEMENTED_MSG("Incompatible blit from format {} to {}", src.format, dst.format);
          return;
-@@ -1397,7 +1437,8 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
+@@ -1361,7 +1401,25 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
+         blit_image_helper.ResolveDepthStencil(dst_framebuffer, src, dst_region, src_region);
+         return;
+     }
+-    if (aspect_mask == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
++    // Pass 7: decided before the shader fallback below. In pass 6 the fallback returned first, so
++    // the main depth buffer was never copied exactly on drivers without D24S8 blits.
++    const bool exact_all = KirbyTest::IsOn(KirbyTest::Switch::ExactCopyAll);
++    const bool exact_copy =
++        (exact_all || KirbyTest::IsOn(KirbyTest::Switch::ExactCopy)) && !is_src_msaa &&
++        !is_dst_msaa && src.ImageHandle() != dst.ImageHandle() &&
++        (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 && src.format == dst.format &&
++        MakeSubresourceLayers(&src).layerCount == MakeSubresourceLayers(&dst).layerCount &&
++        src_region.start.x >= 0 && src_region.start.y >= 0 && dst_region.start.x >= 0 &&
++        dst_region.start.y >= 0 && src_region.end.x > src_region.start.x &&
++        src_region.end.y > src_region.start.y && HaveSameExtent(dst_region, src_region);
++    if ((aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
++        KirbyTestLog(std::format("depth copy {} {}x{} eligible={} bypass_shader={}", src.format,
++                                 src_region.end.x - src_region.start.x,
++                                 src_region.end.y - src_region.start.y, exact_copy,
++                                 exact_copy && exact_all));
++    }
++    if (!(exact_copy && exact_all) &&
++        aspect_mask == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+         const auto format = src.format;
+         const auto can_blit_depth_stencil = [this, format] {
+             switch (format) {
+@@ -1397,7 +1455,8 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
      }
  
      const bool is_resolve = is_src_msaa && !is_dst_msaa;
@@ -543,30 +570,16 @@ index 759a68c..5eb6f29 100644
          blit_image_helper.BlitColorMSAA(dst_framebuffer, src, dst_region, src_region);
          return;
      }
-@@ -1407,8 +1448,21 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
-     const VkImageSubresourceLayers dst_layers = MakeSubresourceLayers(&dst);
+@@ -1408,7 +1467,7 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
      const VkImageSubresourceLayers src_layers = MakeSubresourceLayers(&src);
      scheduler.RequestOutsideRenderPassOperationContext();
-+    const bool exact_copy = KirbyTest::IsOn(KirbyTest::Switch::ExactCopy) &&
-+        !is_src_msaa && !is_dst_msaa && src_image != dst_image &&
-+        (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 && src.format == dst.format &&
-+        src_layers.layerCount == dst_layers.layerCount &&
-+        src_region.start.x >= 0 && src_region.start.y >= 0 &&
-+        dst_region.start.x >= 0 && dst_region.start.y >= 0 &&
-+        src_region.end.x > src_region.start.x && src_region.end.y > src_region.start.y &&
-+        dst_region.end.x - dst_region.start.x == src_region.end.x - src_region.start.x &&
-+        dst_region.end.y - dst_region.start.y == src_region.end.y - src_region.start.y;
-+    if (exact_copy) {
-+        KirbyTestLog(std::format("L exact copy {} {}x{}", src.format,
-+            src_region.end.x - src_region.start.x, src_region.end.y - src_region.start.y));
-+    }
      scheduler.Record([filter, dst_region, src_region, dst_image, src_image, dst_layers, src_layers,
 -                      aspect_mask, is_resolve](vk::CommandBuffer cmdbuf) {
 +                      aspect_mask, is_resolve, exact_copy](vk::CommandBuffer cmdbuf) {
          const std::array read_barriers{
              VkImageMemoryBarrier{
                  .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-@@ -1474,7 +1528,18 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
+@@ -1474,7 +1533,18 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
          };
          cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, VK_PIPELINE_STAGE_TRANSFER_BIT,
                         0, nullptr, nullptr, read_barriers);
@@ -586,7 +599,7 @@ index 759a68c..5eb6f29 100644
              cmdbuf.ResolveImage(src_image, VK_IMAGE_LAYOUT_GENERAL, dst_image,
                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                  MakeImageResolve(dst_region, src_region, dst_layers, src_layers));
-@@ -1491,6 +1556,7 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
+@@ -1491,6 +1561,7 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
  }
  
  void TextureCacheRuntime::ConvertImage(Framebuffer* dst, ImageView& dst_view, ImageView& src_view) {
@@ -594,7 +607,7 @@ index 759a68c..5eb6f29 100644
      if (!dst->RenderPass()) {
          return;
      }
-@@ -1733,6 +1799,10 @@ void TextureCacheRuntime::CopyImageMSAA(Image& dst, Image& src,
+@@ -1733,6 +1804,10 @@ void TextureCacheRuntime::CopyImageMSAA(Image& dst, Image& src,
                                          std::span<const VideoCommon::ImageCopy> copies) {
      const bool msaa_to_non_msaa = src.info.num_samples > 1 && dst.info.num_samples == 1;
      const u32 num_samples = msaa_to_non_msaa ? src.info.num_samples : dst.info.num_samples;
@@ -605,7 +618,7 @@ index 759a68c..5eb6f29 100644
      if (ENABLE_MSAA_RESOLVE_CONSUME && msaa_to_non_msaa && copies.size() == 1 &&
          src.info.format == dst.info.format) {
          const VideoCommon::ImageCopy& copy = copies.front();
-@@ -1957,6 +2027,13 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
+@@ -1957,6 +2032,13 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
        original_image(MakeImage(runtime_.device, runtime_.memory_allocator, info,
                                 runtime->ViewFormats(info.format))),
        aspect_mask(ImageAspectMask(info.format)) {
@@ -619,7 +632,7 @@ index 759a68c..5eb6f29 100644
      if (IsPixelFormatASTC(info.format) && !runtime->device.IsOptimalAstcSupported()) {
          switch (Settings::values.accelerate_astc.GetValue()) {
          case Settings::AstcDecodeMode::Gpu:
-@@ -2956,6 +3033,21 @@ Sampler::VariantKey Sampler::MakeKey(const ImageView& image_view, bool is_depth)
+@@ -2956,6 +3038,21 @@ Sampler::VariantKey Sampler::MakeKey(const ImageView& image_view, bool is_depth)
      VariantKey key{};
      key.reduce_anisotropy = has_added_anisotropy && !image_view.SupportsAnisotropy();
      key.force_nearest = has_linear_filtering && IsPixelFormatInteger(image_view.format);
@@ -690,10 +703,10 @@ index 42f6ca9..dca64ad 100644
  }
 diff --git a/src/video_core/vulkan_common/kirby_test.h b/src/video_core/vulkan_common/kirby_test.h
 new file mode 100644
-index 0000000..0cb4852
+index 0000000..c5c1788
 --- /dev/null
 +++ b/src/video_core/vulkan_common/kirby_test.h
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,74 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -710,6 +723,7 @@ index 0000000..0cb4852
 +    ExactCopy = 18,
 +    StrictMath = 19,
 +    BaseLevel = 20,
++    ExactCopyAll = 21, // ExactCopy, including formats that normally use the shader fallback
 +    Trace = 13,
 +    SkipTarget = 14,
 +    RectTarget = 15,
@@ -733,7 +747,7 @@ index 0000000..0cb4852
 +        unsigned result = 0;
 +        if (const char* text = std::getenv("EDEN_TEST")) {
 +            for (; *text != '\0'; ++text) {
-+                if (*text >= 'D' && *text <= 'N') {
++                if (*text >= 'D' && *text <= 'O') {
 +                    result |= 1U << (10U + static_cast<unsigned>(*text - 'D'));
 +                } else if (*text >= '1' && *text <= '9') {
 +                    result |= 1U << static_cast<unsigned>(*text - '0');
@@ -751,7 +765,7 @@ index 0000000..0cb4852
 +
 +inline constexpr unsigned long long Target = 0xe7aae3b7ae457eb9ULL;
 +inline bool Pass5() noexcept { return (ActiveMask() & (7U << 14)) != 0; }
-+inline bool Pass6() noexcept { return (ActiveMask() & (15U << 17)) != 0; }
++inline bool Pass6() noexcept { return (ActiveMask() & (31U << 17)) != 0; }
 +inline bool Tracing() noexcept { return IsOn(Switch::Trace) || Pass5() || Pass6(); }
 +
 +// Translation and descriptor reads run on the same worker. Preserve nested contexts.

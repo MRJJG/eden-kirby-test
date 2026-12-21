@@ -1,4 +1,15 @@
-# Eden Kirby test build 6
+# Eden Kirby test build 7
+
+Use Vulkan and unchanged settings. Extract the ZIP into a new writable folder. Run 0, then O, then P in the same scene, closing Eden fully after each. Take a screenshot of the characters each time. Logs are saved in test-logs beside eden.exe.
+
+| Test | Attempt | What to check |
+|---|---|---|
+| O | Copy the main depth buffer with vkCmdCopyImage instead of the shader fallback used when the driver has no D24S8 blits | Log shows bypass_shader=true for 1120x630 |
+| P | O together with the D32S8 fallback from K | Same, with K depth image lines |
+
+In pass 6, L only changed the 640x640 D16 copy. The main 1120x630 D24S8 copy still used the shader fallback, so its result was not a test of that copy.
+
+## Pass 6
 
 Use Vulkan. Extract the complete build into a new writable folder. Run K, L, M and N separately, closing Eden and waiting for the console after each. Compare the same open background and a wall. Stop if the scene breaks. Use 0 to return to the normal renderer. Each test has separate cache files. First runs may stutter.
 
