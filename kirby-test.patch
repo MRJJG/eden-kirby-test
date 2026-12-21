@@ -30,18 +30,6 @@ index 3db8bbb..d011ba9 100644
      /// The Position builtin needs to be wrapped in a struct when used as an input
      bool has_broken_spirv_position_input{};
      /// Offset image operands with an unsigned type do not work
-diff --git a/src/video_core/CMakeLists.txt b/src/video_core/CMakeLists.txt
-index 867b487..1334607 100644
---- a/src/video_core/CMakeLists.txt
-+++ b/src/video_core/CMakeLists.txt
-@@ -164,6 +164,7 @@ add_library(video_core STATIC
-     renderer_vulkan/vk_compute_pipeline.h
-     renderer_vulkan/vk_descriptor_buffer.cpp
-     renderer_vulkan/vk_descriptor_buffer.h
-+    renderer_vulkan/vk_depth_workaround.h
-     renderer_vulkan/vk_descriptor_pool.cpp
-     renderer_vulkan/vk_descriptor_pool.h
-     renderer_vulkan/vk_fence_manager.cpp
 diff --git a/src/video_core/renderer_vulkan/blit_image.cpp b/src/video_core/renderer_vulkan/blit_image.cpp
 index da88925..17ae37c 100644
 --- a/src/video_core/renderer_vulkan/blit_image.cpp
@@ -192,42 +180,6 @@ index d058560..a655c8a 100644
      std::vector<MSAACopyPipelineKey> msaa_copy_keys;
      std::vector<vk::Pipeline> msaa_copy_pipelines;
      std::vector<MSAACopyPipelineKey> msaa_copy_depth_keys;
-diff --git a/src/video_core/renderer_vulkan/vk_depth_workaround.h b/src/video_core/renderer_vulkan/vk_depth_workaround.h
-new file mode 100644
-index 0000000..cee7a04
---- /dev/null
-+++ b/src/video_core/renderer_vulkan/vk_depth_workaround.h
-@@ -0,0 +1,30 @@
-+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
-+// SPDX-License-Identifier: GPL-3.0-or-later
-+
-+#pragma once
-+
-+#include <cstdlib>
-+
-+#include "video_core/vulkan_common/vulkan_device.h"
-+
-+import common.types;
-+
-+namespace Vulkan {
-+
-+/// Workarounds for wrong depth reads on Intel's Windows driver. EDEN_DEPTH_TEST selects them with a
-+/// bit mask, everything is enabled when it is not set.
-+enum class DepthWorkaround : u32 {
-+    DrawnClear = 1u << 0,   ///< Clear depth with a draw that writes every pixel
-+    LayoutChange = 1u << 1, ///< Leave and re-enter the general layout after each render pass
-+};
-+
-+[[nodiscard]] inline bool UseDepthWorkaround(const Device& device, DepthWorkaround workaround) {
-+    static const u32 mask = [] {
-+        const char* const value = std::getenv("EDEN_DEPTH_TEST");
-+        return value ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : ~0u;
-+    }();
-+    return device.GetDriverID() == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS &&
-+           (mask & static_cast<u32>(workaround)) != 0;
-+}
-+
-+} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 index 8f751e7..b1834c4 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
@@ -241,30 +193,24 @@ index 8f751e7..b1834c4 100644
          .has_broken_unsigned_image_offsets = false,
          .has_broken_signed_operations = false,
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 0d4135f..4fca77d 100644
+index 0d4135f..df05108 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -28,6 +28,7 @@
- #include "video_core/renderer_vulkan/maxwell_to_vk.h"
- #include "video_core/renderer_vulkan/vk_buffer_cache.h"
- #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
-+#include "video_core/renderer_vulkan/vk_depth_workaround.h"
- #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
- #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
- #include "video_core/renderer_vulkan/vk_query_cache.h"
-@@ -682,6 +683,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -682,6 +682,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          return;
      }
  
++    // Intel's Windows driver can return stale values when a depth buffer cleared with a clear
++    // command is read later in places that were never drawn over. Drawing the clear writes every pixel.
 +    const bool draw_depth_clear =
 +        (aspect_flags & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 && regs.clear_surface.layer == 0 &&
 +        layer_count == 1 && framebuffer->Samples() == VK_SAMPLE_COUNT_1_BIT &&
-+        UseDepthWorkaround(device, DepthWorkaround::DrawnClear);
++        device.GetDriverID() == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
 +
      if (use_stencil && framebuffer->HasAspectStencilBit() && regs.stencil_front_mask != 0xFF &&
          regs.stencil_front_mask != 0) {
          Region2D dst_region = {
-@@ -691,6 +697,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -691,6 +698,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          blit_image.ClearDepthStencil(framebuffer, use_depth, regs.clear_depth,
                                       u8(regs.stencil_front_mask), regs.clear_stencil,
                                       regs.stencil_front_func_mask, dst_region);
@@ -281,56 +227,6 @@ index 0d4135f..4fca77d 100644
      } else if (can_defer_clear) {
          VkClearValue ds_value{};
          ds_value.depthStencil.depth = regs.clear_depth;
-diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
-index 324c4f8..83eb03d 100644
---- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
-+++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
-@@ -16,6 +16,7 @@
- 
- #include "video_core/gpu_logging/gpu_logging.h"
- #include "video_core/renderer_vulkan/vk_command_pool.h"
-+#include "video_core/renderer_vulkan/vk_depth_workaround.h"
- #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
- #include "video_core/renderer_vulkan/vk_master_semaphore.h"
- #include "video_core/renderer_vulkan/vk_scheduler.h"
-@@ -423,6 +424,8 @@ void Scheduler::EndRenderPass()
-         Record([num_images = num_renderpass_images,
-                        images = renderpass_images,
-                        ranges = renderpass_image_ranges,
-+                       change_depth_layout =
-+                           UseDepthWorkaround(device, DepthWorkaround::LayoutChange),
-                        has_transform_feedback = device.IsExtTransformFeedbackSupported()](
-                           vk::CommandBuffer cmdbuf) {
-             std::array<VkImageMemoryBarrier, 9> barriers;
-@@ -464,6 +467,28 @@ void Scheduler::EndRenderPass()
-             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
-                                    0, nullptr, nullptr, vk::Span(barriers.data(), num_images));
-+            if (change_depth_layout) {
-+                // Staying in the general layout may leave depth compressed when it is read.
-+                // A real layout change forces the driver to resolve it.
-+                for (size_t i = 0; i < num_images; ++i) {
-+                    if ((ranges[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0) {
-+                        continue;
-+                    }
-+                    VkImageMemoryBarrier barrier = barriers[i];
-+                    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-+                    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-+                    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-+                                               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-+                                           vk::PIPELINE_STAGE_GRAPHICS_COMPUTE, 0, barrier);
-+                    barrier.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-+                    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-+                    barrier.srcAccessMask = 0;
-+                    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-+                    cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
-+                                           vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0,
-+                                           barrier);
-+                }
-+            }
-             if (has_transform_feedback) {
-                 static constexpr VkMemoryBarrier XFB_OUTPUT_BARRIER{
-                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
 diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
 index 732e790..45759bf 100644
 --- a/src/video_core/texture_cache/texture_cache.h

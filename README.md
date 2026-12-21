@@ -15,28 +15,18 @@ this leaves 0 wrong pixels. Other drivers are not affected.
 
 **Limit:** a 3D texture that has several detail levels will always use the sharpest one.
 
-## Square blocks and missing outlines at 0.5x resolution (being tested)
+## Square blocks and missing outlines at reduced resolution
 
-**Problem:** at 0.5x, glow effects can lose square blocks and parts of a character's outline can
-disappear. Both effects read the depth buffer.
+**Problem:** at 0.5x, glow effects showed white square blocks and parts of a character's outline
+disappeared. Both effects read the depth buffer.
 
-**What this version changes:**
+**Cause:** with Intel's Windows driver, depth cleared with a clear command can read back wrong in
+places that are never drawn over afterwards.
 
-- **Barrier:** Eden checks whether a draw reads the depth buffer it is drawing to. It reused an old
-  answer when only the textures changed, and skipped reads through the same view. It now checks each
-  draw. This applies to all drivers, when the feedback loop barrier setting is on.
-- **Drawn clear:** on Intel's Windows driver, depth is cleared by drawing over it.
-- **Layout change:** on Intel's Windows driver, depth leaves and re-enters the general layout after
-  each render pass.
+**Fix:** with that driver, depth is cleared by drawing over every pixel. In-game, this removed both
+glitches with no noticeable slowdown. Other drivers are not affected.
 
-The cause is not confirmed: it could not be reproduced outside the game. These launchers separate
-the changes:
+**Also:** Eden checks whether a draw reads the depth buffer it is drawing to. It reused an old
+answer when only the textures changed; it now checks each draw. This was not the cause here.
 
-| Launcher | Barrier | Drawn clear | Layout change |
-| --- | --- | --- | --- |
-| `Start Eden.bat` | yes | yes | yes |
-| `Test A - barrier only.bat` | yes | no | no |
-| `Test B - drawn clear.bat` | yes | yes | no |
-| `Test C - layout change.bat` | yes | no | yes |
-
-Close Eden completely before you start another launcher.
+Run `eden.exe` or `Start Eden.bat`. Earlier test versions are still in the git history.
