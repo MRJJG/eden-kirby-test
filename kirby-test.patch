@@ -36,7 +36,7 @@ index 6117798..56877da 100644
              std::scoped_lock lock{build_mutex};
              is_built = true;
 diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-index daf474b..26a0aef 100644
+index daf474b..c4c19e8 100644
 --- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 +++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 @@ -327,8 +327,11 @@ GraphicsPipeline::GraphicsPipeline(
@@ -52,7 +52,32 @@ index daf474b..26a0aef 100644
              std::scoped_lock lock{build_mutex};
              is_built = true;
              build_condvar.notify_one();
-@@ -922,6 +925,10 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
+@@ -363,6 +366,24 @@ void GraphicsPipeline::AddTransition(GraphicsPipeline* transition) {
+ 
+ template <typename Spec>
+ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
++    if (KirbyTest::Pass5()) {
++        const auto fs = key.unique_hashes[5];
++        const bool target = fs == KirbyTest::Target;
++        const bool skip = target && KirbyTest::IsOn(KirbyTest::Switch::SkipTarget);
++        const u32 count = ++diagnostic_requests;
++        if (count == 1 || (target && count != 0 && (count & (count - 1)) == 0)) {
++            const auto& clip = maxwell3d->regs.surface_clip;
++            LOG_INFO(Render_Vulkan,
++                     "[KirbyTest] draw request pipeline={:016x} fs={:016x} vs={:016x} "
++                     "target={} skip={} count={} clip={}x{} indexed={} textures={}",
++                     key.Hash(), fs, key.unique_hashes[1], target, skip, count,
++                     static_cast<u32>(clip.width), static_cast<u32>(clip.height),
++                     is_indexed, num_textures);
++        }
++        if (skip) {
++            return false;
++        }
++    }
+     boost::container::small_vector<VideoCommon::ImageViewInOut, 64> views;
+     boost::container::small_vector<VideoCommon::SamplerId, 64> samplers;
+     views.reserve(num_image_elements);
+@@ -922,6 +943,10 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
  
      const bool supports_alpha_output = fragment_has_color0_output;
      const bool alpha_to_one_supported = device.SupportsAlphaToOne();
@@ -63,7 +88,7 @@ index daf474b..26a0aef 100644
      const VkPipelineMultisampleStateCreateInfo multisample_ci{
          .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
          .pNext = nullptr,
-@@ -931,7 +938,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
+@@ -931,7 +956,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
          .minSampleShading = f32(Settings::values.sample_shading.GetValue()) / 100.0f,
          .pSampleMask = nullptr,
          .alphaToCoverageEnable =
@@ -73,7 +98,7 @@ index daf474b..26a0aef 100644
          .alphaToOneEnable = supports_alpha_output && alpha_to_one_supported &&
                             key.state.alpha_to_one_enabled != 0 ? VK_TRUE : VK_FALSE,
      };
-@@ -1106,6 +1114,9 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
+@@ -1106,6 +1132,9 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
              });
      }
      VkPipelineCreateFlags flags{};
@@ -84,7 +109,7 @@ index daf474b..26a0aef 100644
          flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
      }
 diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
-index d113e00..bea3de5 100644
+index d113e00..ef967c9 100644
 --- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
 +++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
 @@ -23,6 +23,7 @@
@@ -105,11 +130,28 @@ index d113e00..bea3de5 100644
      }
  
      bool SupportsAlphaToOne() const noexcept {
+@@ -184,6 +186,8 @@ private:
+     u32 num_descriptor_entries{};
+     size_t num_image_elements{};
+     u32 num_textures{};
++    // Only read and updated by the draw configuration thread.
++    u32 diagnostic_requests{};
+     u32 attribute_handle{};
+     bool uses_attribute_handle{};
+     bool fragment_has_color0_output{};
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index 8f751e7..0353d9d 100644
+index 8f751e7..99f4235 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-@@ -39,6 +39,7 @@
+@@ -10,6 +10,7 @@
+ #include <iostream>
+ #include <memory>
+ #include <span>
++#include <string>
+ #include <thread>
+ #include <vector>
+ #include <bit>
+@@ -39,6 +40,7 @@
  #include "video_core/shader_environment.h"
  #include "video_core/shader_notify.h"
  #include "video_core/surface.h"
@@ -117,7 +159,7 @@ index 8f751e7..0353d9d 100644
  #include "video_core/vulkan_common/vulkan_device.h"
  #include "video_core/vulkan_common/vulkan_wrapper.h"
  #include "video_core/gpu_logging/gpu_logging.h"
-@@ -499,6 +500,29 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
+@@ -499,6 +501,29 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
      };
      host_info.ApplyDescriptorLimitPolicy();
  
@@ -136,7 +178,7 @@ index 8f751e7..0353d9d 100644
 +        profile.support_demote_to_helper_invocation = false;
 +    }
 +    LOG_INFO(Render_Vulkan,
-+             "[KirbyTest] build 4, mask={}, switches: sync={} float={} int={} discard={} a2c={} resolve={}",
++             "[KirbyTest] build 5, mask={}, switches: sync={} float={} int={} discard={} a2c={} resolve={}",
 +             KirbyTest::ActiveMask(), KirbyTest::IsOn(KirbyTest::Switch::FullSync),
 +             KirbyTest::IsOn(KirbyTest::Switch::FloatMath),
 +             KirbyTest::IsOn(KirbyTest::Switch::IntegerAndMemory),
@@ -147,13 +189,15 @@ index 8f751e7..0353d9d 100644
      if (device.GetMaxVertexInputAttributes() < Maxwell::NumVertexAttributes) {
          LOG_WARNING(Render_Vulkan, "maxVertexInputAttributes is too low: {} < {}",
                      device.GetMaxVertexInputAttributes(), Maxwell::NumVertexAttributes);
-@@ -626,10 +650,15 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
+@@ -626,10 +651,17 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
          LOG_ERROR(Common_Filesystem, "Failed to create pipeline cache directories");
          return;
      }
 -    pipeline_cache_filename = base_dir / "vulkan.bin";
 +    const bool trace = KirbyTest::Tracing();
-+    pipeline_cache_filename = base_dir / (trace ? "kirby4.bin" : "vulkan.bin");
++    const auto prefix = KirbyTest::Pass5() ? std::format("kirby5_{}", KirbyTest::ActiveMask())
++                                           : std::string{"kirby4"};
++    pipeline_cache_filename = base_dir / (trace ? prefix + ".bin" : "vulkan.bin");
 +    if (trace) {
 +        LOG_INFO(Render_Vulkan, "[KirbyTest] isolated cache title={:016x} driver_enabled={}",
 +                 title_id, static_cast<bool>(use_vulkan_pipeline_cache));
@@ -161,11 +205,11 @@ index 8f751e7..0353d9d 100644
  
      if (use_vulkan_pipeline_cache) {
 -        vulkan_pipeline_cache_filename = base_dir / "vulkan_pipelines.bin";
-+        vulkan_pipeline_cache_filename = base_dir / (trace ? "kirby4_driver.bin" : "vulkan_pipelines.bin");
++        vulkan_pipeline_cache_filename = base_dir / (trace ? prefix + "_driver.bin" : "vulkan_pipelines.bin");
          vulkan_pipeline_cache =
              LoadVulkanPipelineCache(vulkan_pipeline_cache_filename, CACHE_VERSION);
      }
-@@ -681,17 +710,26 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
+@@ -681,17 +713,26 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
                  dynamic_features.has_color_write_enable ||
              (key.state.dynamic_vertex_input != 0) !=
                  dynamic_features.has_dynamic_vertex_input) {
@@ -192,7 +236,7 @@ index 8f751e7..0353d9d 100644
              return;
          }
  
-@@ -853,6 +891,11 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
+@@ -853,6 +894,11 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
          Shader::Environment& env{*envs[env_index]};
          ++env_index;
  
@@ -204,9 +248,32 @@ index 8f751e7..0353d9d 100644
          const u32 cfg_offset{static_cast<u32>(env.StartAddress() + sizeof(Shader::ProgramHeader))};
          Shader::Maxwell::Flow::CFG cfg(env, pools.flow_block, cfg_offset, index == 0);
          if (!uses_vertex_a || index != 1) {
-@@ -900,7 +943,19 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
+@@ -898,9 +944,41 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
+ 
+         const auto runtime_info{MakeRuntimeInfo(programs, key, program, previous_stage, device)};
          ConvertLegacyToGeneric(program, runtime_info);
-         const std::vector<u32> code{EmitSPIRV(profile, runtime_info, program, binding)};
+-        const std::vector<u32> code{EmitSPIRV(profile, runtime_info, program, binding)};
++        const auto emit_stage = [&] {
++            if (index == 5 && key.unique_hashes[index] == KirbyTest::Target &&
++                KirbyTest::IsOn(KirbyTest::Switch::ClampTarget)) {
++                auto alternate = profile;
++                alternate.has_broken_spirv_clamp = !profile.has_broken_spirv_clamp;
++                LOG_INFO(Render_Vulkan, "[KirbyTest] J pipeline={:016x} use_min_max={}",
++                         hash, static_cast<bool>(alternate.has_broken_spirv_clamp));
++                return EmitSPIRV(alternate, runtime_info, program, binding);
++            }
++            return EmitSPIRV(profile, runtime_info, program, binding);
++        };
++        const std::vector<u32> code{emit_stage()};
++        if (KirbyTest::Pass5() && index == 5 && key.unique_hashes[index] == KirbyTest::Target) {
++            // Compare emitted words across H/I/J without writing shader binaries.
++            u64 fingerprint = 14695981039346656037ULL;
++            for (const u32 word : code) {
++                fingerprint = (fingerprint ^ word) * 1099511628211ULL;
++            }
++            LOG_INFO(Render_Vulkan, "[KirbyTest] target pipeline={:016x} words={} fingerprint={:016x}",
++                     hash, code.size(), fingerprint);
++        }
          device.SaveShader(code);
 -        modules[stage_index] = BuildShader(device, code);
 +        modules[stage_index] = [&] {
@@ -225,7 +292,7 @@ index 8f751e7..0353d9d 100644
  
          // Text log + .spv dump. Text log is gated by gpu_log_level != Off; .spv dump
          // is independent and gated only by gpu_log_shader_dumps.
-@@ -933,6 +988,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
+@@ -933,6 +1011,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
          render_pass_cache, key, std::move(modules), infos);
  
  } catch (const Shader::Exception& exception) {
@@ -233,7 +300,7 @@ index 8f751e7..0353d9d 100644
      auto hash = key.Hash();
      size_t env_index{0};
      for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
-@@ -1005,6 +1061,11 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
+@@ -1005,6 +1084,11 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
  
      LOG_DEBUG(Render_Vulkan, "{:#016x}", hash);
  
@@ -245,7 +312,7 @@ index 8f751e7..0353d9d 100644
      Shader::Maxwell::Flow::CFG cfg{env, pools.flow_block, env.StartAddress()};
  
      // Dump it before error.
-@@ -1028,7 +1089,19 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
+@@ -1028,7 +1112,19 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
      }
      const std::vector<u32> code{EmitSPIRV(profile, program)};
      device.SaveShader(code);
@@ -266,7 +333,7 @@ index 8f751e7..0353d9d 100644
  
      // Text log + .spv dump. Same split as the graphics path.
      const bool should_log = GPU::Logging::IsActive();
-@@ -1058,7 +1131,7 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
+@@ -1058,7 +1154,7 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
                                               key.unique_hash);
  
  } catch (const Shader::Exception& exception) {
@@ -275,7 +342,7 @@ index 8f751e7..0353d9d 100644
      return nullptr;
  }
  
-@@ -1144,6 +1217,9 @@ vk::PipelineCache PipelineCache::LoadVulkanPipelineCache(const std::filesystem::
+@@ -1144,6 +1240,9 @@ vk::PipelineCache PipelineCache::LoadVulkanPipelineCache(const std::filesystem::
          LOG_INFO(Render_Vulkan,
                   "Loaded Vulkan driver pipeline cache: ", Common::FS::PathToUTF8String(filename));
  
@@ -425,7 +492,7 @@ index 759a68c..598d4d3 100644
      key.drop_custom_border = has_custom_border_colors && image_view.RequiresBorderColorFormat();
      key.srgb_border = has_srgb_border_color && IsPixelFormatSRGB(image_view.format);
 diff --git a/src/video_core/shader_environment.cpp b/src/video_core/shader_environment.cpp
-index 42f6ca9..89801ee 100644
+index 42f6ca9..dca64ad 100644
 --- a/src/video_core/shader_environment.cpp
 +++ b/src/video_core/shader_environment.cpp
 @@ -18,6 +18,7 @@
@@ -452,12 +519,31 @@ index 42f6ca9..89801ee 100644
      return entry;
  }
  
+@@ -379,7 +389,17 @@ Shader::TextureType GraphicsEnvironment::ReadTextureType(u32 handle) {
+     const bool via_header_index{regs.sampler_binding == Maxwell::SamplerBinding::ViaHeaderBinding};
+     auto entry =
+         ReadTextureInfo(regs.tex_header.Address(), regs.tex_header.limit, via_header_index, handle);
+-    const Shader::TextureType result{ConvertTextureType(entry)};
++    const bool use_rect =
++        Vulkan::KirbyTest::IsOn(Vulkan::KirbyTest::Switch::RectTarget) &&
++        Vulkan::KirbyTest::current.shader == Vulkan::KirbyTest::Target &&
++        stage == Shader::Stage::Fragment &&
++        static_cast<unsigned>(entry.texture_type.Value()) == 15U &&
++        Tegra::Texture::TexturePair(handle, via_header_index).first == 0;
++    const auto result = use_rect ? Shader::TextureType::Color2DRect : ConvertTextureType(entry);
++    if (use_rect) {
++        LOG_INFO(Shader, "[KirbyTest] I index=0 type=15 use_rect pipeline={:016x}",
++                 Vulkan::KirbyTest::current.pipeline);
++    }
+     texture_types.emplace(handle, result);
+     return result;
+ }
 diff --git a/src/video_core/vulkan_common/kirby_test.h b/src/video_core/vulkan_common/kirby_test.h
 new file mode 100644
-index 0000000..fe22c17
+index 0000000..ee6ed5e
 --- /dev/null
 +++ b/src/video_core/vulkan_common/kirby_test.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,68 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -471,6 +557,9 @@ index 0000000..fe22c17
 +
 +enum class Switch : unsigned {
 +    Trace = 13,
++    SkipTarget = 14,
++    RectTarget = 15,
++    ClampTarget = 16,
 +    NoOptimize = 10,
 +    DepthNearest = 11,
 +    ColorNearest = 12,
@@ -490,7 +579,7 @@ index 0000000..fe22c17
 +        unsigned result = 0;
 +        if (const char* text = std::getenv("EDEN_TEST")) {
 +            for (; *text != '\0'; ++text) {
-+                if (*text >= 'D' && *text <= 'G') {
++                if (*text >= 'D' && *text <= 'J') {
 +                    result |= 1U << (10U + static_cast<unsigned>(*text - 'D'));
 +                } else if (*text >= '1' && *text <= '9') {
 +                    result |= 1U << static_cast<unsigned>(*text - '0');
@@ -506,7 +595,9 @@ index 0000000..fe22c17
 +    return (ActiveMask() & (1U << static_cast<unsigned>(which))) != 0;
 +}
 +
-+inline bool Tracing() noexcept { return IsOn(Switch::Trace); }
++inline constexpr unsigned long long Target = 0xe7aae3b7ae457eb9ULL;
++inline bool Pass5() noexcept { return (ActiveMask() & (7U << 14)) != 0; }
++inline bool Tracing() noexcept { return IsOn(Switch::Trace) || Pass5(); }
 +
 +// Translation and descriptor reads run on the same worker. Preserve nested contexts.
 +struct Context {

@@ -1,4 +1,18 @@
-# Eden Kirby diagnostic build 4
+# Eden Kirby diagnostic build 5
+
+Use Vulkan. Keep the same graphics settings. Start with H. Compare the same scene with the normal game, then fully close Eden and wait for the console to exit before the next test. Each test saves a timestamped log beside eden.exe in test-logs. Review personal paths before sharing.
+
+| Launcher | Mask | Target fragment shader e7aae3b7ae457eb9 |
+|---|---|---|
+| H | 16384 | Reject draw requests using this fragment shader. Record which objects or effects disappear. |
+| I | 32768 | For invalid type 15 at texture index zero, test rectangle coordinates instead of normalized 2D coordinates. |
+| J | 65536 | Switch between min/max and native floating-point clamp emission for this shader. |
+
+These are brief diagnostic tests. H may hide part or all of the scene. Close Eden if visibility is impaired. I and J leave the draws enabled. Separate cache names keep the three experiments independent. The first launch may stutter.
+
+Search logs for target=true, skip=true, use_rect, use_min_max and fingerprint. Draw request counts are sampled before configuration and do not prove a visible result. A matching fingerprint suggests the emitted SPIR-V did not change. A different fingerprint alone does not establish a fix. The index-zero warning is a lead, not proof of the cause.
+
+## Pass 4 trace mode
 
 Run G twice with Vulkan and disk shader caching enabled. Fully exit Eden between runs and wait for the console to close. Use the same scene and settings both times. G saves separate timestamped logs in test-logs beside eden.exe. Review for personal paths before sharing.
 
