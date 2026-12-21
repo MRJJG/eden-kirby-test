@@ -1,33 +1,17 @@
-# Eden Kirby test build 2
+# Eden Kirby diagnostic build 3
 
-Close Eden between runs. Use Vulkan and the same scene and settings. Start with 0 for a baseline. Compare the character edges against open scenery and a wall. No screenshots needed.
+Use Vulkan and unchanged settings. Extract the entire ZIP to a writable directory. Close Eden before each run. Start with 0 and compare D, E and F separately in the same scene. Exit Eden fully and let the launcher finish. Each of these launchers and C saves a fresh matching log beside eden.exe under test-logs. If verification fails, the console stays open. Review logs for personal paths before sharing.
 
-| Launcher | Log mask | Experiment |
+| Launcher | Mask | Change |
 |---|---|---|
 | 0 | 0 | Baseline |
-| A | 128 | Use the legacy barrier path in the Vulkan command buffer wrapper |
-| B | 256 | Skip matching single-sample depth + stencil blits |
-| C | 512 | Skip matching single-sample depth-only blits |
+| D | 1024 | Request disabled driver optimization for graphics pipelines. May slow rendering. |
+| E | 2048 | Request nearest sampling for linear depth and depth/stencil views |
+| F | 4096 | Request nearest sampling for linear color views. Expect pixelation. |
+| C | 512 | Optional repeat of the depth-only copy test |
 
-B and C intentionally omit rendering work. Other graphics may break or flicker. Use only for a brief comparison, then close Eden. Look for [KirbyTest] diagnostic skipped blit in the log to confirm a hit. Save the log before restarting. The six boolean fields cover only the original tests. Launcher 9 still combines only tests 1–6.
+E and F use Eden's nearest sampler variant, including nearest mip selection and disabled anisotropy. Check for "nearest sampler requested" to verify a matching sampler. Invalid type 15 descriptor reads log stage and index up to 16 times per thread. Cached shaders can skip these reads. A diagnostic change does not establish the root cause.
 
-## Original build notes
+Launchers 1–6, 9, A and B retain their old behavior without log archiving. Launcher 9 combines only 1–6. B and C intentionally skip rendering work and may break visuals.
 
-# Eden test build for the blocky character glitch
-
-An unofficial, modified build of the [Eden](https://git.eden-emu.dev/eden-emu/eden) emulator
-(commit `8aeb5cdd3d`), used to find which part of its Vulkan renderer makes characters look blocky
-on Intel UHD graphics. It is not made or supported by the Eden team. License: GPL-3.0-or-later.
-The full change is in `kirby-test.patch`. No games, keys or firmware are included.
-
-## How to test
-
-1. Close every Eden window.
-2. Start with `9 - Everything on.bat`, open the game and look at the characters.
-3. If they look right, close Eden and try files 1 to 6 one at a time to see which one fixes it.
-4. If they still look wrong, close Eden. The log now has the details for the next attempt.
-
-Slightly jagged edges with file 6 or 9 are expected. If file 9 crashes, try files 1 to 6 instead.
-The first start with a new file can stutter while shaders are rebuilt.
-
-`0 - Normal.bat` has every switch off. The build uses your normal Eden settings and saves.
+Unofficial GPL-3.0-or-later test patch for Eden 8aeb5cdd3d. See the build workflow for source and build steps. No games, keys or firmware included.
