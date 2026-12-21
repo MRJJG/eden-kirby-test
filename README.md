@@ -1,4 +1,12 @@
-# Eden Kirby diagnostic build 3
+# Eden Kirby diagnostic build 4
+
+Run G twice with Vulkan and disk shader caching enabled. Fully exit Eden between runs and wait for the console to close. Use the same scene and settings both times. G saves separate timestamped logs in test-logs beside eden.exe. Review for personal paths before sharing.
+
+G (mask 8192) uses kirby4.bin and kirby4_driver.bin in the title shader cache directory. The first run populates those separate files. Later runs can reuse them. Normal cache files are untouched by this mode. No changes to rendering are intended. Tracing and first-time compilation may slow the game.
+
+Search for [KirbyTest]. Translation source live means runtime translation and disk means a serialized guest shader environment. Driver cache bytes indicate input, not a guaranteed driver cache hit. Stages 0 through 6 are vertex A, vertex B, tessellation control, tessellation evaluation, geometry, fragment and compute. A merged vertex or generated geometry stage may lack a one-to-one match. Invalid TIC reads are sampled and do not establish a failure. Module ready means Vulkan accepted a shader module. Vulkan ready records successful pipeline creation. A successful pipeline can still render incorrectly.
+
+## Previous experiments
 
 Use Vulkan and unchanged settings. Extract the entire ZIP to a writable directory. Close Eden before each run. Start with 0 and compare D, E and F separately in the same scene. Exit Eden fully and let the launcher finish. Each of these launchers and C saves a fresh matching log beside eden.exe under test-logs. If verification fails, the console stays open. Review logs for personal paths before sharing.
 
