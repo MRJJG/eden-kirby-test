@@ -30,6 +30,204 @@ index 3db8bbb..d011ba9 100644
      /// The Position builtin needs to be wrapped in a struct when used as an input
      bool has_broken_spirv_position_input{};
      /// Offset image operands with an unsigned type do not work
+diff --git a/src/video_core/CMakeLists.txt b/src/video_core/CMakeLists.txt
+index 867b487..1334607 100644
+--- a/src/video_core/CMakeLists.txt
++++ b/src/video_core/CMakeLists.txt
+@@ -164,6 +164,7 @@ add_library(video_core STATIC
+     renderer_vulkan/vk_compute_pipeline.h
+     renderer_vulkan/vk_descriptor_buffer.cpp
+     renderer_vulkan/vk_descriptor_buffer.h
++    renderer_vulkan/vk_depth_workaround.h
+     renderer_vulkan/vk_descriptor_pool.cpp
+     renderer_vulkan/vk_descriptor_pool.h
+     renderer_vulkan/vk_fence_manager.cpp
+diff --git a/src/video_core/renderer_vulkan/blit_image.cpp b/src/video_core/renderer_vulkan/blit_image.cpp
+index da88925..17ae37c 100644
+--- a/src/video_core/renderer_vulkan/blit_image.cpp
++++ b/src/video_core/renderer_vulkan/blit_image.cpp
+@@ -961,6 +961,37 @@ void BlitImageHelper::ClearDepthStencil(const Framebuffer* dst_framebuffer, bool
+     scheduler.InvalidateState();
+ }
+ 
++void BlitImageHelper::DrawDepthStencilClear(const Framebuffer* dst_framebuffer, f32 clear_depth,
++                                            u8 stencil_mask, u32 stencil_ref,
++                                            const Region2D& dst_region) {
++    const auto& color_formats = dst_framebuffer->RenderPassKeyBase().color_formats;
++    u32 num_color_attachments = 0;
++    for (u32 index = 0; index < color_formats.size(); ++index) {
++        if (color_formats[index] != VideoCore::Surface::PixelFormat::Invalid) {
++            num_color_attachments = index + 1;
++        }
++    }
++    const BlitDepthStencilPipelineKey key{
++        .renderpass = dst_framebuffer->RenderPass(),
++        .depth_clear = true,
++        .stencil_mask = stencil_mask,
++        .stencil_compare_mask = 0xFF,
++        .stencil_ref = stencil_ref,
++    };
++    const VkPipeline pipeline = FindOrEmplaceDrawnClearPipeline(key, num_color_attachments);
++    const VkPipelineLayout layout = *clear_color_pipeline_layout;
++    scheduler.RequestRenderpass(dst_framebuffer);
++    scheduler.Record([pipeline, layout, clear_depth, dst_region](vk::CommandBuffer cmdbuf) {
++        constexpr std::array blend_constants{0.0f, 0.0f, 0.0f, 0.0f};
++        cmdbuf.SetBlendConstants(blend_constants.data());
++        cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
++        BindBlitState(cmdbuf, dst_region);
++        cmdbuf.PushConstants(layout, VK_SHADER_STAGE_FRAGMENT_BIT, clear_depth);
++        cmdbuf.Draw(3, 1, 0, 0);
++    });
++    scheduler.InvalidateState();
++}
++
+ void BlitImageHelper::CopyMSAAImpl(VkRenderPass renderpass, VkPipeline pipeline,
+                                    VkPipelineLayout layout, VkImage dst_image,
+                                    VkFormat dst_vk_format, VkImage src_image,
+@@ -1465,6 +1496,74 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearStencilPipeline(
+     return *clear_stencil_pipelines.back();
+ }
+ 
++VkPipeline BlitImageHelper::FindOrEmplaceDrawnClearPipeline(
++    const BlitDepthStencilPipelineKey& key, u32 num_color_attachments) {
++    const auto it = std::ranges::find(drawn_clear_keys, key);
++    if (it != drawn_clear_keys.end()) {
++        return *drawn_clear_pipelines[std::distance(drawn_clear_keys.begin(), it)];
++    }
++    drawn_clear_keys.push_back(key);
++    const std::array stages = MakeStages(*clear_color_vert, *clear_stencil_frag);
++    const auto stencil = VkStencilOpState{
++        .failOp = VK_STENCIL_OP_KEEP,
++        .passOp = VK_STENCIL_OP_REPLACE,
++        .depthFailOp = VK_STENCIL_OP_KEEP,
++        .compareOp = VK_COMPARE_OP_ALWAYS,
++        .compareMask = key.stencil_compare_mask,
++        .writeMask = key.stencil_mask,
++        .reference = key.stencil_ref,
++    };
++    const VkPipelineDepthStencilStateCreateInfo depth_stencil_ci{
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
++        .pNext = nullptr,
++        .flags = 0,
++        .depthTestEnable = key.depth_clear,
++        .depthWriteEnable = key.depth_clear,
++        .depthCompareOp = VK_COMPARE_OP_ALWAYS,
++        .depthBoundsTestEnable = VK_FALSE,
++        .stencilTestEnable = VK_TRUE,
++        .front = stencil,
++        .back = stencil,
++        .minDepthBounds = 0.0f,
++        .maxDepthBounds = 0.0f,
++    };
++    // Color targets may be bound too, leave them untouched
++    const std::array<VkPipelineColorBlendAttachmentState, 8> color_attachments{};
++    const VkPipelineColorBlendStateCreateInfo color_blend_ci{
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
++        .pNext = nullptr,
++        .flags = 0,
++        .logicOpEnable = VK_FALSE,
++        .logicOp = VK_LOGIC_OP_CLEAR,
++        .attachmentCount = num_color_attachments,
++        .pAttachments = color_attachments.data(),
++        .blendConstants = {0.0f, 0.0f, 0.0f, 0.0f},
++    };
++    const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
++    drawn_clear_pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
++        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
++        .pNext = nullptr,
++        .flags = 0,
++        .stageCount = static_cast<u32>(stages.size()),
++        .pStages = stages.data(),
++        .pVertexInputState = &PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
++        .pInputAssemblyState = &input_assembly_ci,
++        .pTessellationState = nullptr,
++        .pViewportState = &PIPELINE_VIEWPORT_STATE_CREATE_INFO,
++        .pRasterizationState = &PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
++        .pMultisampleState = &PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
++        .pDepthStencilState = &depth_stencil_ci,
++        .pColorBlendState = &color_blend_ci,
++        .pDynamicState = &PIPELINE_DYNAMIC_STATE_CREATE_INFO,
++        .layout = *clear_color_pipeline_layout,
++        .renderPass = key.renderpass,
++        .subpass = 0,
++        .basePipelineHandle = VK_NULL_HANDLE,
++        .basePipelineIndex = 0,
++    }, device.StaticPipelineCache()));
++    return *drawn_clear_pipelines.back();
++}
++
+ VkPipeline BlitImageHelper::FindOrEmplaceBlitColorMSAAPipeline(const BlitMSAAPipelineKey& key) {
+     const auto it = std::ranges::find(blit_msaa_color_keys, key);
+     if (it != blit_msaa_color_keys.end()) {
+diff --git a/src/video_core/renderer_vulkan/blit_image.h b/src/video_core/renderer_vulkan/blit_image.h
+index d058560..a655c8a 100644
+--- a/src/video_core/renderer_vulkan/blit_image.h
++++ b/src/video_core/renderer_vulkan/blit_image.h
+@@ -128,6 +128,10 @@ public:
+                            u8 stencil_mask, u32 stencil_ref, u32 stencil_compare_mask,
+                            const Region2D& dst_region);
+ 
++    /// Clears depth, and stencil where stencil_mask is set, with a draw instead of a clear command.
++    void DrawDepthStencilClear(const Framebuffer* dst_framebuffer, f32 clear_depth, u8 stencil_mask,
++                               u32 stencil_ref, const Region2D& dst_region);
++
+     void CopyMSAA(RenderPassCache& render_pass_cache, VkImage dst_image,
+                   VideoCore::Surface::PixelFormat dst_format, VkImage src_image,
+                   VideoCore::Surface::PixelFormat src_format, u32 num_samples,
+@@ -179,6 +183,8 @@ private:
+     [[nodiscard]] VkPipeline FindOrEmplaceClearColorPipeline(const BlitImagePipelineKey& key);
+     [[nodiscard]] VkPipeline FindOrEmplaceClearStencilPipeline(
+         const BlitDepthStencilPipelineKey& key);
++    [[nodiscard]] VkPipeline FindOrEmplaceDrawnClearPipeline(
++        const BlitDepthStencilPipelineKey& key, u32 num_color_attachments);
+     [[nodiscard]] VkPipeline FindOrEmplaceMSAACopyPipeline(const MSAACopyPipelineKey& key);
+ 
+     [[nodiscard]] VkPipeline FindOrEmplaceMSAACopyDepthPipeline(const MSAACopyPipelineKey& key,
+@@ -256,6 +262,8 @@ private:
+     std::vector<vk::Pipeline> clear_color_pipelines;
+     std::vector<BlitDepthStencilPipelineKey> clear_stencil_keys;
+     std::vector<vk::Pipeline> clear_stencil_pipelines;
++    std::vector<BlitDepthStencilPipelineKey> drawn_clear_keys;
++    std::vector<vk::Pipeline> drawn_clear_pipelines;
+     std::vector<MSAACopyPipelineKey> msaa_copy_keys;
+     std::vector<vk::Pipeline> msaa_copy_pipelines;
+     std::vector<MSAACopyPipelineKey> msaa_copy_depth_keys;
+diff --git a/src/video_core/renderer_vulkan/vk_depth_workaround.h b/src/video_core/renderer_vulkan/vk_depth_workaround.h
+new file mode 100644
+index 0000000..cee7a04
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/vk_depth_workaround.h
+@@ -0,0 +1,30 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++#include <cstdlib>
++
++#include "video_core/vulkan_common/vulkan_device.h"
++
++import common.types;
++
++namespace Vulkan {
++
++/// Workarounds for wrong depth reads on Intel's Windows driver. EDEN_DEPTH_TEST selects them with a
++/// bit mask, everything is enabled when it is not set.
++enum class DepthWorkaround : u32 {
++    DrawnClear = 1u << 0,   ///< Clear depth with a draw that writes every pixel
++    LayoutChange = 1u << 1, ///< Leave and re-enter the general layout after each render pass
++};
++
++[[nodiscard]] inline bool UseDepthWorkaround(const Device& device, DepthWorkaround workaround) {
++    static const u32 mask = [] {
++        const char* const value = std::getenv("EDEN_DEPTH_TEST");
++        return value ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : ~0u;
++    }();
++    return device.GetDriverID() == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS &&
++           (mask & static_cast<u32>(workaround)) != 0;
++}
++
++} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 index 8f751e7..b1834c4 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
@@ -42,3 +240,185 @@ index 8f751e7..b1834c4 100644
          .has_broken_spirv_position_input = driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY,
          .has_broken_unsigned_image_offsets = false,
          .has_broken_signed_operations = false,
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 0d4135f..4fca77d 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -28,6 +28,7 @@
+ #include "video_core/renderer_vulkan/maxwell_to_vk.h"
+ #include "video_core/renderer_vulkan/vk_buffer_cache.h"
+ #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
++#include "video_core/renderer_vulkan/vk_depth_workaround.h"
+ #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_query_cache.h"
+@@ -682,6 +683,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+         return;
+     }
+ 
++    const bool draw_depth_clear =
++        (aspect_flags & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 && regs.clear_surface.layer == 0 &&
++        layer_count == 1 && framebuffer->Samples() == VK_SAMPLE_COUNT_1_BIT &&
++        UseDepthWorkaround(device, DepthWorkaround::DrawnClear);
++
+     if (use_stencil && framebuffer->HasAspectStencilBit() && regs.stencil_front_mask != 0xFF &&
+         regs.stencil_front_mask != 0) {
+         Region2D dst_region = {
+@@ -691,6 +697,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+         blit_image.ClearDepthStencil(framebuffer, use_depth, regs.clear_depth,
+                                      u8(regs.stencil_front_mask), regs.clear_stencil,
+                                      regs.stencil_front_func_mask, dst_region);
++    } else if (draw_depth_clear) {
++        const Region2D dst_region = {
++            Offset2D{.x = clear_rect.rect.offset.x, .y = clear_rect.rect.offset.y},
++            Offset2D{.x = clear_rect.rect.offset.x + s32(clear_rect.rect.extent.width),
++                     .y = clear_rect.rect.offset.y + s32(clear_rect.rect.extent.height)}};
++        // The clear is a draw on the host, keep it out of the guest's occlusion queries.
++        query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, false);
++        const u8 stencil_mask = (aspect_flags & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 ? 0xFF : 0;
++        blit_image.DrawDepthStencilClear(framebuffer, regs.clear_depth, stencil_mask,
++                                         regs.clear_stencil & 0xFF, dst_region);
+     } else if (can_defer_clear) {
+         VkClearValue ds_value{};
+         ds_value.depthStencil.depth = regs.clear_depth;
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+index 324c4f8..83eb03d 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include "video_core/gpu_logging/gpu_logging.h"
+ #include "video_core/renderer_vulkan/vk_command_pool.h"
++#include "video_core/renderer_vulkan/vk_depth_workaround.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_master_semaphore.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -423,6 +424,8 @@ void Scheduler::EndRenderPass()
+         Record([num_images = num_renderpass_images,
+                        images = renderpass_images,
+                        ranges = renderpass_image_ranges,
++                       change_depth_layout =
++                           UseDepthWorkaround(device, DepthWorkaround::LayoutChange),
+                        has_transform_feedback = device.IsExtTransformFeedbackSupported()](
+                           vk::CommandBuffer cmdbuf) {
+             std::array<VkImageMemoryBarrier, 9> barriers;
+@@ -464,6 +467,28 @@ void Scheduler::EndRenderPass()
+             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
+                                    0, nullptr, nullptr, vk::Span(barriers.data(), num_images));
++            if (change_depth_layout) {
++                // Staying in the general layout may leave depth compressed when it is read.
++                // A real layout change forces the driver to resolve it.
++                for (size_t i = 0; i < num_images; ++i) {
++                    if ((ranges[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0) {
++                        continue;
++                    }
++                    VkImageMemoryBarrier barrier = barriers[i];
++                    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++                    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++                    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
++                                               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
++                                           vk::PIPELINE_STAGE_GRAPHICS_COMPUTE, 0, barrier);
++                    barrier.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++                    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++                    barrier.srcAccessMask = 0;
++                    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++                    cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
++                                           vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0,
++                                           barrier);
++                }
++            }
+             if (has_transform_feedback) {
+                 static constexpr VkMemoryBarrier XFB_OUTPUT_BARRIER{
+                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
+index 732e790..45759bf 100644
+--- a/src/video_core/texture_cache/texture_cache.h
++++ b/src/video_core/texture_cache/texture_cache.h
+@@ -248,18 +248,9 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
+         return;
+     }
+ 
+-    if (render_targets_serial == last_feedback_loop_serial &&
+-        texture_bindings_serial == last_feedback_texture_serial) {
+-        if (last_feedback_loop_result) {
+-            runtime.BarrierFeedbackLoop();
+-        }
+-        return;
+-    }
+-
++    // Draws can sample different textures without changing the render targets or the descriptor
++    // tables, so the result has to be computed for each draw.
+     if (rt_active_mask == 0) {
+-        last_feedback_loop_serial = render_targets_serial;
+-        last_feedback_texture_serial = texture_bindings_serial;
+-        last_feedback_loop_result = false;
+         return;
+     }
+     const u32 depth_bit = 1u << NUM_RT;
+@@ -279,9 +270,6 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
+                     continue;
+             }
+ 
+-            if (depth_active && view.id == render_targets.depth_buffer_id)
+-                continue;
+-
+             const ImageId view_image_id = slot_image_views[view.id].image_id;
+             {
+                 bool is_continue = false;
+@@ -298,9 +286,6 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
+         return false;
+     }();
+ 
+-    last_feedback_loop_serial = render_targets_serial;
+-    last_feedback_texture_serial = texture_bindings_serial;
+-    last_feedback_loop_result = requires_barrier;
+     if (requires_barrier) {
+         runtime.BarrierFeedbackLoop();
+     }
+@@ -344,26 +329,14 @@ void TextureCache<P>::SynchronizeDescriptors(bool compute) {
+         const bool linked_tsc = kepler_compute->launch_description.linked_tsc;
+         const u32 tic_limit = kepler_compute->regs.tic.limit;
+         const u32 tsc_limit = linked_tsc ? tic_limit : kepler_compute->regs.tsc.limit;
+-        bool bindings_changed = false;
+-        if (channel_state->compute_sampler_table.Synchronize(kepler_compute->regs.tsc.Address(), tsc_limit))
+-            bindings_changed = true;
+-        if (channel_state->compute_image_table.Synchronize(kepler_compute->regs.tic.Address(), tic_limit))
+-            bindings_changed = true;
+-        if (bindings_changed) {
+-            ++texture_bindings_serial;
+-        }
++        (void)channel_state->compute_sampler_table.Synchronize(kepler_compute->regs.tsc.Address(), tsc_limit);
++        (void)channel_state->compute_image_table.Synchronize(kepler_compute->regs.tic.Address(), tic_limit);
+     } else {
+         const bool linked_tsc = maxwell3d->regs.sampler_binding == Tegra::Engines::Maxwell3D::Regs::SamplerBinding::ViaHeaderBinding;
+         const u32 tic_limit = maxwell3d->regs.tex_header.limit;
+         const u32 tsc_limit = linked_tsc ? tic_limit : maxwell3d->regs.tex_sampler.limit;
+-        bool bindings_changed = false;
+-        if (channel_state->graphics_sampler_table.Synchronize(maxwell3d->regs.tex_sampler.Address(), tsc_limit))
+-            bindings_changed = true;
+-        if (channel_state->graphics_image_table.Synchronize(maxwell3d->regs.tex_header.Address(), tic_limit))
+-            bindings_changed = true;
+-        if (bindings_changed) {
+-            ++texture_bindings_serial;
+-        }
++        (void)channel_state->graphics_sampler_table.Synchronize(maxwell3d->regs.tex_sampler.Address(), tsc_limit);
++        (void)channel_state->graphics_image_table.Synchronize(maxwell3d->regs.tex_header.Address(), tic_limit);
+     }
+ }
+ 
+diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/texture_cache/texture_cache_base.h
+index 61eba97..d69e2b7 100644
+--- a/src/video_core/texture_cache/texture_cache_base.h
++++ b/src/video_core/texture_cache/texture_cache_base.h
+@@ -443,10 +443,6 @@ private:
+     u32 rt_active_mask = 0;
+     std::array<ImageId, 8> rt_image_id{};
+     ImageId rt_depth_image_id{};
+-    u64 texture_bindings_serial = 0;
+-    u64 last_feedback_loop_serial = 0;
+-    u64 last_feedback_texture_serial = 0;
+-    bool last_feedback_loop_result = false;
+     FramebufferId last_framebuffer_id{};
+     u64 last_framebuffer_serial = 0;
+ 
