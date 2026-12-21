@@ -1,4 +1,17 @@
-# Eden Kirby diagnostic build 5
+# Eden Kirby test build 6
+
+Use Vulkan. Extract the complete build into a new writable folder. Run K, L, M and N separately, closing Eden and waiting for the console after each. Compare the same open background and a wall. Stop if the scene breaks. Use 0 to return to the normal renderer. Each test has separate cache files. First runs may stutter.
+
+| Test | Attempt | What to check |
+|---|---|---|
+| K | Request Eden's 32-bit floating-point depth and stencil fallback for compatible 24-bit depth images | Check for D32S8=true. May use more GPU memory. |
+| L | Use direct Vulkan image copies for matching single-sample depth regions | Look for L exact copy. Preserves stencil where present. |
+| M | Request no contraction for arithmetic that uses the SPIR-V floating-point decoration helper | Check edges and lighting. May cost performance. |
+| N | Use explicit LOD zero for eligible ordinary 2D implicit samples without bias or LOD clamp | Check for changes in corruption and distant texture shimmer. |
+
+K–N are renderer-wide experiments for this session. No draw calls are intentionally removed. The timestamped text files in test-logs include sampled image view slots and one generated fragment shader dump as hexadecimal SPIR-V words if the target is compiled. The slots represent the combined view list, not necessarily Vulkan binding numbers. Review logs for paths and shader data before sharing. Keep logs private.
+
+## Pass 5
 
 Use Vulkan. Keep the same graphics settings. Start with H. Compare the same scene with the normal game, then fully close Eden and wait for the console to exit before the next test. Each test saves a timestamped log beside eden.exe in test-logs. Review personal paths before sharing.
 
