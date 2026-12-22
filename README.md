@@ -34,18 +34,22 @@ answer when only the textures changed; it now checks each draw. This was not the
 **Problem:** on Vulkan at 0.5x, the title screen shows pieces of the scene in wrong places and black
 areas. At 1x, or with a mod that turns off the game's dynamic resolution, it looks right.
 
-**Suspected causes:** the game changes its rendering size all the time. Neither cause is confirmed.
+**What tests showed:** the picture is right when depth buffers are kept at full size (Test C), but the
+game runs slower. So the problem is in the scaled depth buffers.
 
-- **Resize:** Eden can change the scale of an image while it is setting up a draw to that image. The
-  image is then missing from that draw, or the draw uses the wrong scale.
-- **Viewport:** when the game turns off the viewport transform, Eden did not scale the drawing area.
+**Suspected causes:** neither is confirmed in the game yet.
 
-| Launcher | Resize fix | Viewport fix | Depth buffers kept at full size |
+- **Depth scaling:** Intel's Windows driver cannot scale depth images directly, so Eden scales them
+  with a draw. That draw read the new, empty image instead of the original one.
+- **Depth copies:** the game changes its rendering size all the time, and Eden copies depth between
+  images of different sizes. Intel's driver may return wrong values for depth that was not drawn.
+
+| Launcher | Depth scaling fix | Depth copy fix | Depth buffers kept at full size |
 | --- | --- | --- | --- |
 | `Start Eden.bat` | yes | yes | no |
-| `Test A - resize fix only.bat` | yes | no | no |
-| `Test B - viewport fix only.bat` | no | yes | no |
-| `Test C - full size depth.bat` | yes | yes | yes |
+| `Test A - depth scaling fix only.bat` | yes | no | no |
+| `Test B - depth copy fix only.bat` | no | yes | no |
+| `Test C - full size depth.bat` | no | no | yes |
 
 With a scaled resolution, this version also writes lines with `[scale]` to Eden's log. They show
 whether the game runs into these problems. Close Eden completely before you start another launcher.

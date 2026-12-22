@@ -337,7 +337,7 @@ index 0d4135f..9803a9f 100644
          scissor.offset.x = static_cast<int32_t>(x);
          scissor.offset.y = static_cast<int32_t>(y);
 diff --git a/src/video_core/renderer_vulkan/vk_texture_cache.cpp b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
-index 759a68c..fcf731e 100644
+index 759a68c..5290668 100644
 --- a/src/video_core/renderer_vulkan/vk_texture_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
 @@ -29,6 +29,7 @@
@@ -397,7 +397,7 @@ index 759a68c..fcf731e 100644
              .src_offset = VideoCommon::Offset3D(0, 0, 0),
              .dst_offset = VideoCommon::Offset3D(0, 0, 0),
              .extent =
-@@ -1634,6 +1656,14 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
+@@ -1634,12 +1656,38 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
                      .depth = (std::min)(dst.info.size.depth, src.info.size.depth),
                  },
          };
@@ -412,7 +412,31 @@ index 759a68c..fcf731e 100644
          return ReinterpretImage(dst, src, std::span{&one_copy, 1});
      }
      boost::container::small_vector<VkImageCopy, 16> vk_copies(copies.size());
-@@ -2447,6 +2477,11 @@ bool Image::ScaleUp(bool ignore) {
+     const VkImageAspectFlags aspect_mask = dst.AspectMask();
+     ASSERT(aspect_mask == src.AspectMask());
+ 
++    // Intel's Windows driver can return stale values for depth that was not written by a draw
++    const auto is_simple = [](const Image& image) {
++        return image.info.type == ImageType::e2D && image.info.num_samples == 1 &&
++               image.info.resources.levels == 1 && image.info.resources.layers == 1;
++    };
++    if ((aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 && copies.size() == 1 && is_simple(dst) &&
++        is_simple(src) && dst.info.format == src.info.format &&
++        device.GetDriverID() == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS &&
++        ((aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) == 0 ||
++         device.IsExtShaderStencilExportSupported()) &&
++        VideoCommon::UseScaleTest(VideoCommon::ScaleTest::DrawnDepthCopy)) {
++        if (VideoCommon::IsNewScaleEvent('Z', dst.info.format)) {
++            LOG_INFO(Render_Vulkan, "[scale] depth copied with a draw: {} {}x{}", dst.info.format,
++                     dst.info.size.width, dst.info.size.height);
++        }
++        return dst.DrawDepthCopy(src, copies.front());
++    }
++
+     std::ranges::transform(copies, vk_copies.begin(), [aspect_mask](const auto& copy) {
+         return MakeImageCopy(copy, aspect_mask);
+     });
+@@ -2447,6 +2495,11 @@ bool Image::ScaleUp(bool ignore) {
          return false;
      }
      ASSERT(info.type != ImageType::Linear);
@@ -424,7 +448,7 @@ index 759a68c..fcf731e 100644
      flags |= ImageFlagBits::Rescaled;
      has_scaled = true;
      if (!scaled_image) {
-@@ -2487,6 +2522,11 @@ bool Image::ScaleDown(bool ignore) {
+@@ -2487,6 +2540,11 @@ bool Image::ScaleDown(bool ignore) {
          return false;
      }
      ASSERT(info.type != ImageType::Linear);
@@ -436,12 +460,179 @@ index 759a68c..fcf731e 100644
      flags &= ~ImageFlagBits::Rescaled;
      current_image = &Image::original_image;
      if (ignore) {
+@@ -2507,8 +2565,70 @@ bool Image::ScaleDown(bool ignore) {
+     return true;
+ }
+ 
++ImageView& Image::BlitView(bool scaled) {
++    std::unique_ptr<ImageView>& view = scaled ? scale_view : normal_view;
++    if (!view) {
++        // Views are created for the current image
++        const auto previous_image = current_image;
++        current_image = scaled ? &Image::scaled_image : &Image::original_image;
++        const auto view_info =
++            VideoCommon::ImageViewInfo(VideoCommon::ImageViewType::e2D, info.format);
++        view = std::make_unique<ImageView>(*runtime, view_info, VideoCommon::NULL_IMAGE_ID, *this);
++        current_image = previous_image;
++    }
++    return *view;
++}
++
++Framebuffer& Image::BlitFramebuffer(bool scaled) {
++    std::optional<Framebuffer>& framebuffer = scaled ? scale_framebuffer : normal_framebuffer;
++    if (!framebuffer) {
++        const auto& resolution = runtime->resolution;
++        const bool is_2d = info.type == ImageType::e2D;
++        const u32 scaled_width = resolution.ScaleUp(info.size.width);
++        const u32 scaled_height = is_2d ? resolution.ScaleUp(info.size.height) : info.size.height;
++        const auto [samples_x, samples_y] = VideoCommon::SamplesLog2(info.num_samples);
++        const VkExtent2D extent{
++            .width = (std::max)(scaled_width, info.size.width) >> samples_x,
++            .height = (std::max)(scaled_height, info.size.height) >> samples_y,
++        };
++        const bool is_color = aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT;
++        ImageView* const view = &BlitView(scaled);
++        framebuffer.emplace(*runtime, is_color ? view : nullptr, is_color ? nullptr : view, extent,
++                            scaled);
++    }
++    return *framebuffer;
++}
++
++void Image::DrawDepthCopy(Image& src, const VideoCommon::ImageCopy& copy) {
++    using VideoCommon::Region2D;
++    const auto make_region = [&copy](const VideoCommon::Offset3D& offset) {
++        return Region2D{
++            .start = {offset.x, offset.y},
++            .end = {offset.x + static_cast<s32>(copy.extent.width),
++                    offset.y + static_cast<s32>(copy.extent.height)},
++        };
++    };
++    const Region2D dst_region = make_region(copy.dst_offset);
++    const Region2D src_region = make_region(copy.src_offset);
++    const Framebuffer& dst_framebuffer = BlitFramebuffer(True(flags & ImageFlagBits::Rescaled));
++    ImageView& src_view = src.BlitView(True(src.flags & ImageFlagBits::Rescaled));
++    if ((aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) {
++        runtime->blit_image_helper.BlitDepthStencil(
++            &dst_framebuffer, src_view, dst_region, src_region,
++            Tegra::Engines::Fermi2D::Filter::Point, Tegra::Engines::Fermi2D::Operation::SrcCopy);
++    } else {
++        runtime->blit_image_helper.BlitDepth(&dst_framebuffer, src_view, dst_region, src_region);
++    }
++}
++
+ bool Image::BlitScaleHelper(bool scale_up) {
+     using namespace VideoCommon;
++    if ((aspect_mask & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT)) == 0) {
++        // TODO: Use helper blits where applicable
++        flags &= ~ImageFlagBits::Rescaled;
++        LOG_ERROR(Render_Vulkan, "Device does not support scaling format {}", info.format);
++        return false;
++    }
+     static constexpr auto BLIT_OPERATION = Tegra::Engines::Fermi2D::Operation::SrcCopy;
+     const bool is_color{aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT};
+     const bool is_bilinear{is_color && !IsPixelFormatInteger(info.format)};
+@@ -2519,11 +2639,13 @@ bool Image::BlitScaleHelper(bool scale_up) {
+     const auto& resolution = runtime->resolution;
+     const u32 scaled_width = resolution.ScaleUp(info.size.width);
+     const u32 scaled_height = is_2d ? resolution.ScaleUp(info.size.height) : info.size.height;
+-    std::unique_ptr<ImageView>& blit_view = scale_up ? scale_view : normal_view;
+-    std::optional<Framebuffer>& blit_framebuffer = scale_up ? scale_framebuffer : normal_framebuffer;
+-    if (!blit_view) {
+-        const auto view_info = ImageViewInfo(ImageViewType::e2D, info.format);
+-        blit_view = std::make_unique<ImageView>(*runtime, view_info, NULL_IMAGE_ID, *this);
++    // Read the image that is being scaled, not the one that is drawn to
++    const bool read_source = UseScaleTest(ScaleTest::ScaleSource);
++    ImageView& src_view = BlitView(read_source ? !scale_up : scale_up);
++    const Framebuffer& dst_framebuffer = BlitFramebuffer(scale_up);
++    if (IsNewScaleEvent('H', info.format, scale_up)) {
++        LOG_INFO(Render_Vulkan, "[scale] scaled with a draw: {} {}x{} scale_up={} read_source={}",
++                 info.format, info.size.width, info.size.height, scale_up, read_source);
+     }
+ 
+     const auto [samples_x, samples_y] = VideoCommon::SamplesLog2(info.num_samples);
+@@ -2539,43 +2661,28 @@ bool Image::BlitScaleHelper(bool scale_up) {
+         .start = {0, 0},
+         .end = {s32(dst_width), s32(dst_height)},
+     };
+-    const VkExtent2D extent{
+-        .width = (std::max)(scaled_width, info.size.width) >> samples_x,
+-        .height = (std::max)(scaled_height, info.size.height) >> samples_y,
+-    };
+-
+-    auto* view_ptr = blit_view.get();
+     if (aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT) {
+-        if (!blit_framebuffer)
+-            blit_framebuffer.emplace(*runtime, view_ptr, nullptr, extent, scale_up);
+         if (info.num_samples > 1) {
+-            runtime->blit_image_helper.BlitColorMSAA(&*blit_framebuffer, *blit_view,
++            runtime->blit_image_helper.BlitColorMSAA(&dst_framebuffer, src_view,
+                 dst_region, src_region);
+         } else {
+-            runtime->blit_image_helper.BlitColor(&*blit_framebuffer, *blit_view,
++            runtime->blit_image_helper.BlitColor(&dst_framebuffer, src_view,
+                 dst_region, src_region, operation, BLIT_OPERATION);
+         }
+-    } else if ((aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
+-        if (!blit_framebuffer)
+-            blit_framebuffer.emplace(*runtime, nullptr, view_ptr, extent, scale_up);
++    } else {
+         const bool has_stencil = (aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+         const bool can_blit_stencil =
+             has_stencil && runtime->device.IsExtShaderStencilExportSupported();
+         if (info.num_samples > 1) {
+-            runtime->blit_image_helper.BlitDepthStencilMSAA(&*blit_framebuffer, *blit_view,
++            runtime->blit_image_helper.BlitDepthStencilMSAA(&dst_framebuffer, src_view,
+                 dst_region, src_region);
+         } else if (can_blit_stencil) {
+-            runtime->blit_image_helper.BlitDepthStencil(&*blit_framebuffer, *blit_view,
++            runtime->blit_image_helper.BlitDepthStencil(&dst_framebuffer, src_view,
+                 dst_region, src_region, operation, BLIT_OPERATION);
+         } else {
+-            runtime->blit_image_helper.BlitDepth(&*blit_framebuffer, *blit_view, dst_region,
++            runtime->blit_image_helper.BlitDepth(&dst_framebuffer, src_view, dst_region,
+                                                  src_region);
+         }
+-    } else {
+-        // TODO: Use helper blits where applicable
+-        flags &= ~ImageFlagBits::Rescaled;
+-        LOG_ERROR(Render_Vulkan, "Device does not support scaling format {}", info.format);
+-        return false;
+     }
+     return true;
+ }
+diff --git a/src/video_core/renderer_vulkan/vk_texture_cache.h b/src/video_core/renderer_vulkan/vk_texture_cache.h
+index 405d135..4ce1fdd 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_cache.h
++++ b/src/video_core/renderer_vulkan/vk_texture_cache.h
+@@ -395,6 +395,9 @@ public:
+ 
+     bool ScaleDown(bool ignore = false);
+ 
++    /// Copies depth, and stencil when present, from another image of the same format with a draw
++    void DrawDepthCopy(Image& src, const VideoCommon::ImageCopy& copy);
++
+     u64 allocation_tick;
+ 
+     friend class BlockLinearUnswizzle3DPass;
+@@ -402,6 +405,12 @@ public:
+ private:
+     bool BlitScaleHelper(bool scale_up);
+ 
++    /// Returns a view of the scaled or the original image, whichever is in use
++    ImageView& BlitView(bool scaled);
++
++    /// Returns a framebuffer that draws to the scaled or the original image
++    Framebuffer& BlitFramebuffer(bool scaled);
++
+     bool NeedsScaleHelper() const;
+ 
+     Scheduler* scheduler{};
 diff --git a/src/video_core/texture_cache/scale_test.h b/src/video_core/texture_cache/scale_test.h
 new file mode 100644
-index 0000000..bde0d88
+index 0000000..427d5f3
 --- /dev/null
 +++ b/src/video_core/texture_cache/scale_test.h
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,47 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -462,8 +653,10 @@ index 0000000..bde0d88
 +    FullSizeDepth = 1u << 1, ///< Never scale depth buffers
 +    RetryTargets = 1u << 2,  ///< Set up a draw again when one of its images changed scale
 +    ViewportSize = 1u << 3,  ///< Scale viewports that cover the surface clip
++    ScaleSource = 1u << 4,   ///< Scale images with draws that read the image being scaled
++    DrawnDepthCopy = 1u << 5, ///< Copy depth with draws on Intel's Windows driver
 +};
-+constexpr u32 DEFAULT_SCALE_TESTS = 1u | 4u | 8u;
++constexpr u32 DEFAULT_SCALE_TESTS = 1u | 4u | 8u | 16u | 32u;
 +
 +[[nodiscard]] inline bool UseScaleTest(ScaleTest test) {
 +    static const u32 mask = [] {
@@ -488,18 +681,21 @@ index 0000000..bde0d88
 +
 +} // namespace VideoCommon
 diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
-index 732e790..e94268c 100644
+index 732e790..2c12999 100644
 --- a/src/video_core/texture_cache/texture_cache.h
 +++ b/src/video_core/texture_cache/texture_cache.h
-@@ -19,6 +19,7 @@
+@@ -17,8 +17,10 @@
+ #include "video_core/engines/kepler_compute.h"
+ #include "video_core/guest_memory.h"
  #include "video_core/host1x/gpu_device_memory_manager.h"
++#include "video_core/texture_cache/formatter.h"
  #include "video_core/texture_cache/image_view_base.h"
  #include "video_core/texture_cache/samples_helper.h"
 +#include "video_core/texture_cache/scale_test.h"
  #include "video_core/texture_cache/texture_cache_base.h"
  #include "video_core/texture_cache/util.h"
  #include "video_core/textures/decoders.h"
-@@ -248,18 +249,9 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
+@@ -248,18 +250,9 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
          return;
      }
  
@@ -520,7 +716,7 @@ index 732e790..e94268c 100644
          return;
      }
      const u32 depth_bit = 1u << NUM_RT;
-@@ -279,9 +271,6 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
+@@ -279,9 +272,6 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
                      continue;
              }
  
@@ -530,7 +726,7 @@ index 732e790..e94268c 100644
              const ImageId view_image_id = slot_image_views[view.id].image_id;
              {
                  bool is_continue = false;
-@@ -298,9 +287,6 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
+@@ -298,9 +288,6 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
          return false;
      }();
  
@@ -540,7 +736,7 @@ index 732e790..e94268c 100644
      if (requires_barrier) {
          runtime.BarrierFeedbackLoop();
      }
-@@ -344,26 +330,14 @@ void TextureCache<P>::SynchronizeDescriptors(bool compute) {
+@@ -344,26 +331,14 @@ void TextureCache<P>::SynchronizeDescriptors(bool compute) {
          const bool linked_tsc = kepler_compute->launch_description.linked_tsc;
          const u32 tic_limit = kepler_compute->regs.tic.limit;
          const u32 tsc_limit = linked_tsc ? tic_limit : kepler_compute->regs.tsc.limit;
@@ -571,7 +767,7 @@ index 732e790..e94268c 100644
      }
  }
  
-@@ -463,36 +437,62 @@ bool TextureCache<P>::RescaleRenderTargets() {
+@@ -463,36 +438,62 @@ bool TextureCache<P>::RescaleRenderTargets() {
      return rescaled;
  }
  
@@ -651,7 +847,7 @@ index 732e790..e94268c 100644
      rt_active_mask = 0;
      rt_image_id = {};
      for (size_t i = 0; i < rt_image_id.size(); ++i) {
-@@ -1306,6 +1306,10 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
+@@ -1306,6 +1307,10 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
      if (Settings::values.resolution_info.downscale && !image.info.downscaleable) {
          return false;
      }
@@ -662,7 +858,7 @@ index 732e790..e94268c 100644
      if (True(image.flags & (ImageFlagBits::Rescaled | ImageFlagBits::CheckingRescalable))) {
          return true;
      }
-@@ -1327,6 +1331,7 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
+@@ -1327,6 +1332,7 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
  
  template <class P>
  void TextureCache<P>::InvalidateScale(Image& image) {
@@ -670,6 +866,19 @@ index 732e790..e94268c 100644
      if (image.scale_tick <= frame_tick) {
          image.scale_tick = frame_tick + 1;
      }
+@@ -2641,6 +2647,12 @@ void TextureCache<P>::CopyImage(ImageId dst_id, ImageId src_id, std::vector<Imag
+         }
+         return runtime.CopyImage(dst, src, copies);
+     }
++    if (Settings::values.resolution_info.active &&
++        IsNewScaleEvent('C', dst.info.format, src.info.format, is_rescaled)) {
++        LOG_INFO(HW_GPU, "[scale] convert: {} {}x{} <- {} {}x{} scaled={}", dst.info.format,
++                 dst.info.size.width, dst.info.size.height, src.info.format, src.info.size.width,
++                 src.info.size.height, is_rescaled);
++    }
+     UNIMPLEMENTED_IF(dst.info.type != ImageType::e2D);
+     UNIMPLEMENTED_IF(src.info.type != ImageType::e2D);
+     if (runtime.ShouldReinterpret(dst, src)) {
 diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/texture_cache/texture_cache_base.h
 index 61eba97..98c7a49 100644
 --- a/src/video_core/texture_cache/texture_cache_base.h
