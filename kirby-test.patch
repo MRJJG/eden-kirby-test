@@ -192,6 +192,60 @@ index d058560..a655c8a 100644
      std::vector<MSAACopyPipelineKey> msaa_copy_keys;
      std::vector<vk::Pipeline> msaa_copy_pipelines;
      std::vector<MSAACopyPipelineKey> msaa_copy_depth_keys;
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index daf474b..f7fbd39 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -24,6 +24,7 @@
+ #include "video_core/renderer_vulkan/vk_texture_cache.h"
+ #include "video_core/renderer_vulkan/vk_update_descriptor.h"
+ #include "video_core/shader_notify.h"
++#include "video_core/texture_cache/scale_test.h"
+ #include "video_core/texture_cache/texture_cache.h"
+ #include "video_core/vulkan_common/vulkan_device.h"
+ #include "video_core/gpu_logging/gpu_logging.h"
+@@ -546,6 +547,26 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
+     buffer_cache.UpdateGraphicsBuffers(is_indexed);
+     buffer_cache.BindHostGeometryBuffers(is_indexed);
+ 
++    // Preparing the render targets can change the scale of the sampled images and the other way
++    // around. The views and scales pushed below have to be the final ones.
++    const bool retry_targets = VideoCommon::UseScaleTest(VideoCommon::ScaleTest::RetryTargets);
++    if (retry_targets) {
++        static constexpr int MAX_ATTEMPTS = 4;
++        for (int attempt = 0; attempt < MAX_ATTEMPTS; ++attempt) {
++            const u64 scale_serial = texture_cache.ScaleSerial();
++            texture_cache.UpdateRenderTargets(false);
++            if (scale_serial == texture_cache.ScaleSerial()) {
++                break;
++            }
++            if (VideoCommon::IsNewScaleEvent('P', attempt)) {
++                LOG_INFO(Render_Vulkan, "[scale] images changed scale during a draw, attempt {}",
++                         attempt);
++            }
++            texture_cache.FillImageViews(std::span(views.data(), views.size()), false,
++                                         Spec::has_images);
++        }
++    }
++
+     guest_descriptor_queue.Acquire(scheduler, num_descriptor_entries, uses_descriptor_buffer);
+ 
+     RescalingPushConstant rescaling;
+@@ -582,7 +603,13 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
+         buffer_cache.runtime.PostCopyBarrier();
+         buffer_cache.any_buffer_uploaded = false;
+     }
+-    texture_cache.UpdateRenderTargets(false);
++    if (!retry_targets) {
++        const u64 scale_serial = texture_cache.ScaleSerial();
++        texture_cache.UpdateRenderTargets(false);
++        if (scale_serial != texture_cache.ScaleSerial() && VideoCommon::IsNewScaleEvent('O')) {
++            LOG_INFO(Render_Vulkan, "[scale] images changed scale after binding them (not fixed)");
++        }
++    }
+     texture_cache.CheckFeedbackLoop(std::span<const VideoCommon::ImageViewInOut>{views.data(),
+                                                                                  views.size()});
+     if (IsBuilt() && !pipeline) {
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 index 8f751e7..b1834c4 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
@@ -205,10 +259,18 @@ index 8f751e7..b1834c4 100644
          .has_broken_unsigned_image_offsets = false,
          .has_broken_signed_operations = false,
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 0d4135f..df05108 100644
+index 0d4135f..9803a9f 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -682,6 +682,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -38,6 +38,7 @@
+ #include "video_core/renderer_vulkan/vk_texture_cache.h"
+ #include "video_core/renderer_vulkan/vk_update_descriptor.h"
+ #include "video_core/shader_cache.h"
++#include "video_core/texture_cache/scale_test.h"
+ #include "video_core/texture_cache/texture_cache_base.h"
+ #include "video_core/vulkan_common/vulkan_device.h"
+ #include "video_core/vulkan_common/vulkan_wrapper.h"
+@@ -682,6 +683,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          return;
      }
  
@@ -222,7 +284,7 @@ index 0d4135f..df05108 100644
      if (use_stencil && framebuffer->HasAspectStencilBit() && regs.stencil_front_mask != 0xFF &&
          regs.stencil_front_mask != 0) {
          Region2D dst_region = {
-@@ -691,6 +698,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -691,6 +699,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          blit_image.ClearDepthStencil(framebuffer, use_depth, regs.clear_depth,
                                       u8(regs.stencil_front_mask), regs.clear_stencil,
                                       regs.stencil_front_func_mask, dst_region);
@@ -239,8 +301,43 @@ index 0d4135f..df05108 100644
      } else if (can_defer_clear) {
          VkClearValue ds_value{};
          ds_value.depthStencil.depth = regs.clear_depth;
+@@ -1328,6 +1346,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
+         float y = static_cast<float>(regs.surface_clip.y);
+         float width = (std::max)(1.0f, static_cast<float>(regs.surface_clip.width));
+         float height = (std::max)(1.0f, static_cast<float>(regs.surface_clip.height));
++        if (texture_cache.IsRescaling()) {
++            if (VideoCommon::IsNewScaleEvent('V')) {
++                LOG_INFO(Render_Vulkan, "[scale] viewport covers the surface clip, {}x{}", width,
++                         height);
++            }
++            if (VideoCommon::UseScaleTest(VideoCommon::ScaleTest::ViewportSize)) {
++                const float scale = Settings::values.resolution_info.up_factor;
++                x *= scale;
++                y *= scale;
++                width = (std::max)(1.0f, width * scale);
++                height = (std::max)(1.0f, height * scale);
++            }
++        }
+         if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
+             y += height;
+             height = -height;
+@@ -1380,6 +1411,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
+         if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
+             y = regs.surface_clip.height - (y + height);
+         }
++        if (texture_cache.IsRescaling() &&
++            VideoCommon::UseScaleTest(VideoCommon::ScaleTest::ViewportSize)) {
++            const auto& resolution = Settings::values.resolution_info;
++            x = resolution.ScaleUp(x);
++            y = resolution.ScaleUp(y);
++            width = resolution.ScaleUp(width);
++            height = resolution.ScaleUp(height);
++        }
+         VkRect2D scissor{};
+         scissor.offset.x = static_cast<int32_t>(x);
+         scissor.offset.y = static_cast<int32_t>(y);
 diff --git a/src/video_core/renderer_vulkan/vk_texture_cache.cpp b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
-index 759a68c..3554c52 100644
+index 759a68c..fcf731e 100644
 --- a/src/video_core/renderer_vulkan/vk_texture_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
 @@ -29,6 +29,7 @@
@@ -251,7 +348,7 @@ index 759a68c..3554c52 100644
  #include "video_core/texture_cache/util.h"
  #include "video_core/vulkan_common/vulkan_device.h"
  #include "video_core/vulkan_common/vulkan_memory_allocator.h"
-@@ -1200,11 +1201,34 @@ void TextureCacheRuntime::BarrierFeedbackLoop() {
+@@ -1200,11 +1201,31 @@ void TextureCacheRuntime::BarrierFeedbackLoop() {
      scheduler.RequestOutsideRenderPassOperationContext();
  }
  
@@ -263,11 +360,8 @@ index 759a68c..3554c52 100644
 +        return;
 +    }
 +    const auto& copy = copies.front();
-+    if (!VideoCommon::IsNewScaleEvent(name[0], dst.info.format, src.info.format,
-+                                      dst.info.size.width, dst.info.size.height,
-+                                      src.info.size.width, src.info.size.height, dst_scaled,
-+                                      src_scaled, copy.extent.width, copy.extent.height,
-+                                      copies.size())) {
++    if (!VideoCommon::IsNewScaleEvent(name[0], dst.info.format, src.info.format, dst_scaled,
++                                      src_scaled)) {
 +        return;
 +    }
 +    LOG_INFO(Render_Vulkan,
@@ -286,7 +380,7 @@ index 759a68c..3554c52 100644
      boost::container::small_vector<VkBufferImageCopy, 16> vk_in_copies(copies.size());
      boost::container::small_vector<VkBufferImageCopy, 16> vk_out_copies(copies.size());
      const VkImageAspectFlags src_aspect_mask = src.AspectMask();
-@@ -1615,6 +1639,7 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
+@@ -1615,6 +1636,7 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
      if (ENABLE_MSAA_RESOLVE_CONSUME) {
          InvalidateResolveShadow(dst.Handle());
      }
@@ -294,7 +388,7 @@ index 759a68c..3554c52 100644
      // As per the size-compatible formats section of vulkan, copy manually via ReinterpretImage
      // these images that aren't size-compatible
      if (BytesPerBlock(src.info.format) != BytesPerBlock(dst.info.format)) {
-@@ -1623,7 +1648,7 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
+@@ -1623,7 +1645,7 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
          // would read past the source image and fill destination rows out of order.
          const u32 bpp_src = BytesPerBlock(src.info.format) / DefaultBlockWidth(src.info.format);
          const u32 bpp_dst = BytesPerBlock(dst.info.format) / DefaultBlockWidth(dst.info.format);
@@ -303,7 +397,7 @@ index 759a68c..3554c52 100644
              .src_offset = VideoCommon::Offset3D(0, 0, 0),
              .dst_offset = VideoCommon::Offset3D(0, 0, 0),
              .extent =
-@@ -1634,6 +1659,14 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
+@@ -1634,6 +1656,14 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
                      .depth = (std::min)(dst.info.size.depth, src.info.size.depth),
                  },
          };
@@ -318,12 +412,11 @@ index 759a68c..3554c52 100644
          return ReinterpretImage(dst, src, std::span{&one_copy, 1});
      }
      boost::container::small_vector<VkImageCopy, 16> vk_copies(copies.size());
-@@ -2447,6 +2480,12 @@ bool Image::ScaleUp(bool ignore) {
+@@ -2447,6 +2477,11 @@ bool Image::ScaleUp(bool ignore) {
          return false;
      }
      ASSERT(info.type != ImageType::Linear);
-+    if (VideoCommon::IsNewScaleEvent('U', info.format, info.size.width, info.size.height,
-+                                     info.resources.levels, info.resources.layers, ignore)) {
++    if (VideoCommon::IsNewScaleEvent('U', info.format, ignore)) {
 +        LOG_INFO(Render_Vulkan, "[scale] shrink: {} {}x{} levels {} layers {} skip_blit={}",
 +                 info.format, info.size.width, info.size.height, info.resources.levels,
 +                 info.resources.layers, ignore);
@@ -331,12 +424,11 @@ index 759a68c..3554c52 100644
      flags |= ImageFlagBits::Rescaled;
      has_scaled = true;
      if (!scaled_image) {
-@@ -2487,6 +2526,12 @@ bool Image::ScaleDown(bool ignore) {
+@@ -2487,6 +2522,11 @@ bool Image::ScaleDown(bool ignore) {
          return false;
      }
      ASSERT(info.type != ImageType::Linear);
-+    if (VideoCommon::IsNewScaleEvent('D', info.format, info.size.width, info.size.height,
-+                                     info.resources.levels, info.resources.layers, ignore)) {
++    if (VideoCommon::IsNewScaleEvent('D', info.format, ignore)) {
 +        LOG_INFO(Render_Vulkan, "[scale] restore: {} {}x{} levels {} layers {} skip_blit={}",
 +                 info.format, info.size.width, info.size.height, info.resources.levels,
 +                 info.resources.layers, ignore);
@@ -346,10 +438,10 @@ index 759a68c..3554c52 100644
      if (ignore) {
 diff --git a/src/video_core/texture_cache/scale_test.h b/src/video_core/texture_cache/scale_test.h
 new file mode 100644
-index 0000000..73aa9dd
+index 0000000..bde0d88
 --- /dev/null
 +++ b/src/video_core/texture_cache/scale_test.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,45 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -364,17 +456,20 @@ index 0000000..73aa9dd
 +namespace VideoCommon {
 +
 +/// Temporary switches to find rendering errors that only happen with a scaled resolution.
-+/// EDEN_SCALE_TEST selects them with a bit mask, only CopySize is enabled when it is not set.
++/// EDEN_SCALE_TEST selects them with a bit mask, DEFAULT_SCALE_TESTS is used when it is not set.
 +enum class ScaleTest : u32 {
 +    CopySize = 1u << 0,      ///< Scale the size of copies between formats of different sizes
 +    FullSizeDepth = 1u << 1, ///< Never scale depth buffers
++    RetryTargets = 1u << 2,  ///< Set up a draw again when one of its images changed scale
++    ViewportSize = 1u << 3,  ///< Scale viewports that cover the surface clip
 +};
++constexpr u32 DEFAULT_SCALE_TESTS = 1u | 4u | 8u;
 +
 +[[nodiscard]] inline bool UseScaleTest(ScaleTest test) {
 +    static const u32 mask = [] {
 +        const char* const value = std::getenv("EDEN_SCALE_TEST");
 +        return value ? static_cast<u32>(std::strtoul(value, nullptr, 10))
-+                     : static_cast<u32>(ScaleTest::CopySize);
++                     : DEFAULT_SCALE_TESTS;
 +    }();
 +    return (mask & static_cast<u32>(test)) != 0;
 +}
@@ -382,7 +477,7 @@ index 0000000..73aa9dd
 +/// Returns true the first time a combination of values is seen, to log each kind of event once.
 +template <typename... Args>
 +[[nodiscard]] bool IsNewScaleEvent(Args... args) {
-+    static constexpr size_t MAX_EVENTS = 4000;
++    static constexpr size_t MAX_EVENTS = 400;
 +    static std::mutex mutex;
 +    static std::unordered_set<u64> seen;
 +    u64 key = 0xcbf29ce484222325ULL;
@@ -393,7 +488,7 @@ index 0000000..73aa9dd
 +
 +} // namespace VideoCommon
 diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
-index 732e790..9c7647d 100644
+index 732e790..e94268c 100644
 --- a/src/video_core/texture_cache/texture_cache.h
 +++ b/src/video_core/texture_cache/texture_cache.h
 @@ -19,6 +19,7 @@
@@ -476,7 +571,87 @@ index 732e790..9c7647d 100644
      }
  }
  
-@@ -1306,6 +1280,10 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
+@@ -463,36 +437,62 @@ bool TextureCache<P>::RescaleRenderTargets() {
+     return rescaled;
+ }
+ 
++template <class P>
++void TextureCache<P>::LogTargetScaleChange(const char* name) {
++    const auto& regs = maxwell3d->regs;
++    const u32 format = static_cast<u32>(regs.rt[0].format);
++    if (IsNewScaleEvent('T', name[0], format, regs.zeta_enable)) {
++        LOG_INFO(HW_GPU, "[scale] target changed scale during setup ({}): format {:#x} {}x{} depth={}",
++                 name, format, regs.surface_clip.width.Value(), regs.surface_clip.height.Value(),
++                 regs.zeta_enable != 0);
++    }
++}
++
+ template <class P>
+ void TextureCache<P>::UpdateRenderTargets(bool is_clear) {
+     using namespace VideoCommon::Dirty;
+     auto& flags = maxwell3d->dirty.flags;
+-    if (!flags[Dirty::RenderTargets]) {
++    // Synchronizing a render target with its aliases can change its scale. That deletes its views
++    // and unbinds it, so the render targets have to be looked up again.
++    const auto prepare_targets = [&] {
++        const u64 old_serial = scale_serial;
+         for (size_t index = 0; index < NUM_RT; ++index) {
+-            ImageViewId& color_buffer_id = render_targets.color_buffer_ids[index];
++            const ImageViewId color_buffer_id = render_targets.color_buffer_ids[index];
+             PrepareImageView(color_buffer_id, true, is_clear && IsFullClear(color_buffer_id));
+         }
+-        const ImageViewId depth_buffer_id = render_targets.depth_buffer_id;
+-        PrepareImageView(depth_buffer_id, true, is_clear && IsFullClear(depth_buffer_id));
+-        return;
+-    }
+-
++        const ImageViewId depth_id = render_targets.depth_buffer_id;
++        PrepareImageView(depth_id, true, is_clear && IsFullClear(depth_id));
++        return old_serial == scale_serial;
++    };
+     const VideoCommon::RenderTargets previous_render_targets = render_targets;
+-    const bool rescaled = RescaleRenderTargets();
+-    if (is_rescaling != rescaled) {
+-        flags[Dirty::RescaleViewports] = true;
+-        flags[Dirty::RescaleScissors] = true;
+-        is_rescaling = rescaled;
++    if (!flags[Dirty::RenderTargets]) {
++        if (prepare_targets()) {
++            return;
++        }
++        LogTargetScaleChange("bound");
++        if (!UseScaleTest(ScaleTest::RetryTargets)) {
++            return;
++        }
+     }
+ 
+-    for (size_t index = 0; index < NUM_RT; ++index) {
+-        ImageViewId& color_buffer_id = render_targets.color_buffer_ids[index];
+-        PrepareImageView(color_buffer_id, true, is_clear && IsFullClear(color_buffer_id));
++    static constexpr int MAX_ATTEMPTS = 4;
++    for (int attempt = 0; attempt < MAX_ATTEMPTS; ++attempt) {
++        const bool rescaled = RescaleRenderTargets();
++        if (is_rescaling != rescaled) {
++            flags[Dirty::RescaleViewports] = true;
++            flags[Dirty::RescaleScissors] = true;
++            is_rescaling = rescaled;
++        }
++        if (prepare_targets()) {
++            break;
++        }
++        LogTargetScaleChange(attempt == MAX_ATTEMPTS - 1 ? "gave up" : "new");
++        if (!UseScaleTest(ScaleTest::RetryTargets)) {
++            break;
++        }
+     }
+     const ImageViewId depth_buffer_id = render_targets.depth_buffer_id;
+ 
+-    PrepareImageView(depth_buffer_id, true, is_clear && IsFullClear(depth_buffer_id));
+-
+     rt_active_mask = 0;
+     rt_image_id = {};
+     for (size_t i = 0; i < rt_image_id.size(); ++i) {
+@@ -1306,6 +1306,10 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
      if (Settings::values.resolution_info.downscale && !image.info.downscaleable) {
          return false;
      }
@@ -487,11 +662,39 @@ index 732e790..9c7647d 100644
      if (True(image.flags & (ImageFlagBits::Rescaled | ImageFlagBits::CheckingRescalable))) {
          return true;
      }
+@@ -1327,6 +1331,7 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
+ 
+ template <class P>
+ void TextureCache<P>::InvalidateScale(Image& image) {
++    ++scale_serial;
+     if (image.scale_tick <= frame_tick) {
+         image.scale_tick = frame_tick + 1;
+     }
 diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/texture_cache/texture_cache_base.h
-index 61eba97..d69e2b7 100644
+index 61eba97..98c7a49 100644
 --- a/src/video_core/texture_cache/texture_cache_base.h
 +++ b/src/video_core/texture_cache/texture_cache_base.h
-@@ -443,10 +443,6 @@ private:
+@@ -255,6 +255,11 @@ public:
+ 
+     [[nodiscard]] bool IsRescaling() const noexcept;
+ 
++    /// Changes each time the scale of an image changes, which deletes the views of that image
++    [[nodiscard]] u64 ScaleSerial() const noexcept {
++        return scale_serial;
++    }
++
+     [[nodiscard]] bool IsRescaling(const ImageViewBase& image_view) const noexcept;
+ 
+     /// Create channel state.
+@@ -423,6 +428,7 @@ private:
+ 
+     bool ImageCanRescale(ImageBase& image);
+     void InvalidateScale(Image& image);
++    void LogTargetScaleChange(const char* name);
+     bool ScaleUp(Image& image);
+     bool ScaleDown(Image& image);
+     u64 GetScaledImageSizeBytes(const ImageBase& image);
+@@ -443,10 +449,6 @@ private:
      u32 rt_active_mask = 0;
      std::array<ImageId, 8> rt_image_id{};
      ImageId rt_depth_image_id{};
@@ -502,3 +705,11 @@ index 61eba97..d69e2b7 100644
      FramebufferId last_framebuffer_id{};
      u64 last_framebuffer_serial = 0;
  
+@@ -457,6 +459,7 @@ private:
+     DAddr virtual_invalid_space{};
+ 
+     bool has_deleted_images = false;
++    u64 scale_serial = 0;
+     bool is_rescaling = false;
+     u64 total_used_memory = 0;
+     u64 minimum_memory;

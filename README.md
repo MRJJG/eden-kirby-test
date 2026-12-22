@@ -31,18 +31,21 @@ answer when only the textures changed; it now checks each draw. This was not the
 
 ## Broken pictures in Luigi's Mansion 3 at 0.5x resolution (being tested)
 
-**Problem:** on Vulkan at 0.5x, the title screen shows pieces of other images and black areas. At 1x
-it looks right.
+**Problem:** on Vulkan at 0.5x, the title screen shows pieces of the scene in wrong places and black
+areas. At 1x, or with a mod that turns off the game's dynamic resolution, it looks right.
 
-**Suspected cause:** when Eden copies between images whose pixels have different sizes, it uses the
-full size of the images even if they were shrunk. The copy then goes past their edges. It is not
-confirmed yet that the game does this.
+**Suspected causes:** the game changes its rendering size all the time. Neither cause is confirmed.
 
-| Launcher | Corrected copy size | Depth buffers kept at full size |
-| --- | --- | --- |
-| `Start Eden.bat` | yes | no |
-| `Test A - old copy size.bat` | no | no |
-| `Test B - full size depth.bat` | yes | yes |
+- **Resize:** Eden can change the scale of an image while it is setting up a draw to that image. The
+  image is then missing from that draw, or the draw uses the wrong scale.
+- **Viewport:** when the game turns off the viewport transform, Eden did not scale the drawing area.
 
-With a scaled resolution, this version also writes lines with `[scale]` to Eden's log. They list
-the images that were scaled or copied. Close Eden completely before you start another launcher.
+| Launcher | Resize fix | Viewport fix | Depth buffers kept at full size |
+| --- | --- | --- | --- |
+| `Start Eden.bat` | yes | yes | no |
+| `Test A - resize fix only.bat` | yes | no | no |
+| `Test B - viewport fix only.bat` | no | yes | no |
+| `Test C - full size depth.bat` | yes | yes | yes |
+
+With a scaled resolution, this version also writes lines with `[scale]` to Eden's log. They show
+whether the game runs into these problems. Close Eden completely before you start another launcher.
