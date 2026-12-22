@@ -29,32 +29,33 @@ glitches with no noticeable slowdown. Other drivers are not affected.
 **Also:** Eden checks whether a draw reads the depth buffer it is drawing to. It reused an old
 answer when only the textures changed; it now checks each draw. This was not the cause here.
 
-## Broken pictures in Luigi's Mansion 3 at 0.5x resolution (being tested)
+## Broken pictures in Luigi's Mansion 3 at 0.5x resolution
 
-**Problem:** on Vulkan at 0.5x, the title screen shows pieces of the scene in wrong places and black
-areas. At 1x, or with a mod that turns off the game's dynamic resolution, it looks right.
+**Problem:** on Vulkan at 0.5x, the title screen showed pieces of the scene in wrong places and black
+areas. At 1x it looked right.
 
-**What the recorded pictures show:** in the broken frames, most of the scene is already missing from
-the first pass that draws it, although its depth buffer was just cleared. The missing parts are blocks
-of about 8x4 pixels or larger areas.
+**Cause:** when Eden made the 0.5x copy of a depth image with a draw, it never told the driver that the
+new image had no valid contents yet. The game's dynamic resolution makes new depth images all the time.
 
-**Likely cause:** when Eden makes the 0.5x copy of an image with a draw, it never told the driver that
-the new image had no valid contents yet. The driver's hidden depth data could then start as garbage and
-reject parts of the scene. The game's dynamic resolution makes new depth buffers all the time. Images
-at 1x were set up correctly.
+**Fix (confirmed in the game):** new scaled images are set up before they are drawn to. This fix alone
+is enough, so `Start Eden.bat` no longer turns on the earlier experimental scaling fixes.
 
-**Fix (not confirmed in the game yet):** new scaled images are set up before they are drawn to.
+## Stretched ghost heads in Luigi's Mansion 3 (being investigated)
 
-| Launcher | New fix | Earlier experimental scaling fixes |
-| --- | --- | --- |
-| `Start Eden.bat` | yes | yes |
-| `Test E - new depth fix only.bat` | yes | no |
+**Problem:** the heads of some ghosts turn into huge colored triangles.
+
+**Suspect, not proven:** a geometry shader that makes thin strips from the edges of an animated model,
+probably hair. All launchers include the fixes above.
+
+| Launcher | What it changes |
+| --- | --- |
+| `Start Eden.bat` | nothing, for normal play |
+| `Test F - hide hair strips.bat` | hides everything drawn with a geometry shader |
+| `Test G - simple geometry.bat` | uses simpler geometry shader instructions, a possible fix |
+| `Test H - hide tessellation.bat` | hides everything drawn with tessellation |
+| `Record geometry.bat` | records the numbers the game gives to those draws |
 
 Close Eden completely before you start another launcher.
 
-### Recording pictures
-
-`Record pictures.bat` uses the same fixes as `Start Eden.bat`. It also records two frames about every
-300 frames: what they draw, and from frame 900 on also their images. The game freezes for a moment each
-time. The files are `scale_trace_2045.txt` and `scale_pictures_2045.bin` in `%APPDATA%\eden\log`. They
-can take several hundred MB and can be deleted afterwards.
+`Record geometry.bat` writes `geometry_17408.bin` to `%APPDATA%\eden\log`, about 50 MB at most. It
+contains game data, so do not share it publicly. It can be deleted afterwards.

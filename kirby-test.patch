@@ -1,5 +1,43 @@
+diff --git a/src/shader_recompiler/backend/spirv/emit_spirv.cpp b/src/shader_recompiler/backend/spirv/emit_spirv.cpp
+index 890bad2..e4bba68 100644
+--- a/src/shader_recompiler/backend/spirv/emit_spirv.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv.cpp
+@@ -235,6 +235,23 @@ spv::ExecutionMode ExecutionMode(TessSpacing spacing) {
+     throw InvalidArgument("Tessellation spacing {}", spacing);
+ }
+ 
++/// True when the shader can emit to a stream other than the first one
++bool UsesOtherGeometryStreams(const IR::Program& program) {
++    for (const IR::Block* const block : program.blocks) {
++        for (const IR::Inst& inst : block->Instructions()) {
++            const IR::Opcode opcode{inst.GetOpcode()};
++            if (opcode != IR::Opcode::EmitVertex && opcode != IR::Opcode::EndPrimitive) {
++                continue;
++            }
++            const IR::Value stream{inst.Arg(0)};
++            if (!stream.IsImmediate() || stream.U32() != 0) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
+ void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
+     const std::span interfaces(ctx.interfaces.data(), ctx.interfaces.size());
+     spv::ExecutionModel execution_model{};
+@@ -266,7 +283,8 @@ void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
+     case Stage::Geometry:
+         execution_model = spv::ExecutionModel::Geometry;
+         ctx.AddCapability(spv::Capability::Geometry);
+-        if (ctx.profile.support_geometry_streams) {
++        if (ctx.profile.support_geometry_streams &&
++            (!UsePlainEmitVertex() || UsesOtherGeometryStreams(program))) {
+             ctx.AddCapability(spv::Capability::GeometryStreams);
+         }
+         switch (ctx.runtime_info.input_topology) {
 diff --git a/src/shader_recompiler/backend/spirv/emit_spirv.h b/src/shader_recompiler/backend/spirv/emit_spirv.h
-index 7aed6fb..a6d31f3 100644
+index 7aed6fb..9f75659 100644
 --- a/src/shader_recompiler/backend/spirv/emit_spirv.h
 +++ b/src/shader_recompiler/backend/spirv/emit_spirv.h
 @@ -6,6 +6,8 @@
@@ -11,7 +49,7 @@ index 7aed6fb..a6d31f3 100644
  #include <vector>
  
  #include "shader_recompiler/backend/bindings.h"
-@@ -32,7 +34,15 @@ struct RenderAreaLayout {
+@@ -32,7 +34,24 @@ struct RenderAreaLayout {
  };
  constexpr u32 RESCALING_LAYOUT_WORDS_OFFSET = offsetof(RescalingLayout, rescaling_textures);
  constexpr u32 RESCALING_LAYOUT_DOWN_FACTOR_OFFSET = offsetof(RescalingLayout, down_factor);
@@ -24,6 +62,15 @@ index 7aed6fb..a6d31f3 100644
 +        return value == nullptr || (std::strtoul(value, nullptr, 10) & 64) != 0;
 +    }();
 +    return is_separate ? static_cast<u32>(sizeof(RescalingLayout)) : 0u;
++}
++
++/// Temporary switch: bit 8192 of EDEN_SCALE_TEST, off when it is not set.
++[[nodiscard]] inline bool UsePlainEmitVertex() {
++    static const bool is_plain = [] {
++        const char* const value = std::getenv("EDEN_SCALE_TEST");
++        return value != nullptr && (std::strtoul(value, nullptr, 10) & 8192) != 0;
++    }();
++    return is_plain;
 +}
  
  [[nodiscard]] std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings);
@@ -47,6 +94,28 @@ index f8e32d1..81b86f2 100644
          const ImageOperands operands(ctx, info.has_bias != 0, false, info.has_lod_clamp != 0,
                                       bias_lc, offset);
          color = Emit(&EmitContext::OpImageSparseSampleImplicitLod,
+diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_special.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_special.cpp
+index 8eca1fa..b57ca9b 100644
+--- a/src/shader_recompiler/backend/spirv/emit_spirv_special.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv_special.cpp
+@@ -155,6 +155,8 @@ void EmitEmitVertex(EmitContext& ctx, const IR::Value& stream) {
+     }
+     if (!ctx.profile.support_geometry_streams) {
+         throw NotImplementedException("Geometry streams");
++    } else if (UsePlainEmitVertex() && stream.IsImmediate() && stream.U32() == 0) {
++        ctx.OpEmitVertex();
+     } else if (stream.IsImmediate()) {
+         ctx.OpEmitStreamVertex(ctx.Def(stream));
+     } else {
+@@ -168,6 +170,8 @@ void EmitEmitVertex(EmitContext& ctx, const IR::Value& stream) {
+ void EmitEndPrimitive(EmitContext& ctx, const IR::Value& stream) {
+     if (!ctx.profile.support_geometry_streams) {
+         throw NotImplementedException("Geometry streams");
++    } else if (UsePlainEmitVertex() && stream.IsImmediate() && stream.U32() == 0) {
++        ctx.OpEndPrimitive();
+     } else if (stream.IsImmediate()) {
+         ctx.OpEndStreamPrimitive(ctx.Def(stream));
+     } else {
 diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
 index 5bf2929..05b1f84 100644
 --- a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
@@ -348,10 +417,18 @@ index 8f751e7..b1834c4 100644
          .has_broken_unsigned_image_offsets = false,
          .has_broken_signed_operations = false,
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 0d4135f..de6889b 100644
+index 0d4135f..4a4ec8e 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -38,6 +38,7 @@
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cstring>
+ #include <memory>
+ #include <mutex>
+ 
+@@ -38,6 +39,7 @@
  #include "video_core/renderer_vulkan/vk_texture_cache.h"
  #include "video_core/renderer_vulkan/vk_update_descriptor.h"
  #include "video_core/shader_cache.h"
@@ -359,15 +436,140 @@ index 0d4135f..de6889b 100644
  #include "video_core/texture_cache/texture_cache_base.h"
  #include "video_core/vulkan_common/vulkan_device.h"
  #include "video_core/vulkan_common/vulkan_wrapper.h"
-@@ -249,6 +250,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+@@ -177,6 +179,108 @@ DrawParams MakeDrawParams(const Tegra::Engines::Maxwell3D::DrawManager::State& d
+     return params;
+ }
+ 
++/// Temporary: saves what the game gives to draws with a geometry or tessellation shader
++void SaveGeometryInputs(Tegra::Engines::Maxwell3D& maxwell3d, Tegra::MemoryManager& gpu_memory,
++                        BufferCache& buffer_cache, bool is_indexed) {
++    static VideoCommon::GeometryRecorder recorder;
++    static constexpr size_t MAX_BLOB = 2ULL << 20;
++    const auto& regs = maxwell3d.regs;
++    const auto& draw_state = maxwell3d.draw_manager.draw_state;
++    const auto& index_buffer = draw_state.index_buffer;
++    const u32 count = is_indexed ? index_buffer.count : draw_state.vertex_buffer.count;
++
++    u64 key = count;
++    const auto add_key = [&key](u64 value) { key = (key ^ value) * 0x100000001b3ULL; };
++    for (const auto& pipeline : regs.pipelines) {
++        add_key(pipeline.enable != 0 ? pipeline.offset : 0);
++    }
++    add_key(is_indexed ? index_buffer.IndexStart() : 0);
++    if (!recorder.ShouldSave(key)) {
++        return;
++    }
++
++    std::vector<u8> data;
++    const auto save = [&](const std::string& name, GPUVAddr address, size_t size) {
++        size = (std::min)(size, MAX_BLOB);
++        const bool is_mapped = size != 0 && gpu_memory.IsFullyMappedRange(address, size);
++        data.assign(is_mapped ? size : 0, u8{0});
++        bool is_gpu_modified = false;
++        if (is_mapped) {
++            gpu_memory.ReadBlockUnsafe(address, data.data(), size);
++            if (const auto device_addr = gpu_memory.GpuToCpuAddress(address)) {
++                is_gpu_modified = buffer_cache.IsRegionGpuModified(*device_addr, size);
++            }
++        }
++        recorder.Blob(std::format("{} address {:x} size {} mapped {} gpu_modified {}", name, address,
++                                  size, is_mapped ? 1 : 0, is_gpu_modified ? 1 : 0),
++                      data);
++    };
++
++    recorder.Line(std::format(
++        "DRAW topology {} indexed {} count {} first {} base_vertex {} instances {} "
++        "base_instance {} patch_vertices {} xfb {} raster {} restart {}",
++        static_cast<u32>(draw_state.topology), is_indexed ? 1 : 0, count,
++        is_indexed ? index_buffer.first : draw_state.vertex_buffer.first,
++        static_cast<s32>(draw_state.base_index), draw_state.instance_count,
++        draw_state.base_instance, u32{regs.patch_vertices},
++        static_cast<u32>(regs.transform_feedback_enabled), static_cast<u32>(regs.rasterize_enable),
++        static_cast<u32>(regs.primitive_restart.enabled)));
++    for (size_t i = 0; i < regs.pipelines.size(); ++i) {
++        recorder.Line(std::format("PROGRAM {} enabled {} offset {:x}", i,
++                                  regs.IsShaderConfigEnabled(i) ? 1 : 0,
++                                  u32{regs.pipelines[i].offset}));
++        // The start of the code, to find the shader in the cache
++        if (regs.IsShaderConfigEnabled(i)) {
++            save(std::format("code {}", i), regs.program_region.Address() + regs.pipelines[i].offset,
++                 256);
++        }
++    }
++    for (size_t i = 0; i < regs.vertex_attrib_format.size(); ++i) {
++        recorder.Line(std::format("ATTRIBUTE {} {:08x}", i, u32{regs.vertex_attrib_format[i].hex}));
++    }
++
++    u64 max_vertex = u64{draw_state.vertex_buffer.first} + draw_state.vertex_buffer.count;
++    if (is_indexed) {
++        const size_t index_size = index_buffer.FormatSizeInBytes();
++        save(std::format("indices {}", index_size), index_buffer.IndexStart(), count * index_size);
++        const u32 restart_index = regs.primitive_restart.index;
++        u32 max_index = 0;
++        for (size_t i = 0; i + index_size <= data.size(); i += index_size) {
++            u32 index = 0;
++            std::memcpy(&index, data.data() + i, index_size);
++            if (regs.primitive_restart.enabled == 0 || index != restart_index) {
++                max_index = (std::max)(max_index, index);
++            }
++        }
++        max_vertex = u64{max_index} + draw_state.base_index + 1;
++    }
++    for (size_t i = 0; i < regs.vertex_streams.size(); ++i) {
++        const auto& stream = regs.vertex_streams[i];
++        if (!stream.IsEnabled()) {
++            continue;
++        }
++        const u32 stride = stream.stride;
++        const GPUVAddr end = regs.vertex_stream_limits[i].Address() + 1;
++        const u64 available = end > stream.Address() ? end - stream.Address() : 0;
++        const u64 wanted = stride == 0 ? 64 : (max_vertex + 1) * stride;
++        save(std::format("vertices {} stride {} available {}", i, stride, available),
++             stream.Address(), static_cast<size_t>((std::min)(available, wanted)));
++    }
++    for (size_t stage = 0; stage < maxwell3d.state.shader_stages.size(); ++stage) {
++        if (!regs.IsShaderConfigEnabled(stage + 1)) {
++            continue;
++        }
++        const auto& const_buffers = maxwell3d.state.shader_stages[stage].const_buffers;
++        for (size_t i = 0; i < const_buffers.size(); ++i) {
++            if (const_buffers[i].enabled) {
++                save(std::format("constants {} {}", stage, i), const_buffers[i].address,
++                     (std::min)(size_t{const_buffers[i].size}, size_t{4096}));
++            }
++        }
++    }
++    recorder.EndDraw();
++}
++
+ bool SupportsPrimitiveRestart(VkPrimitiveTopology topology) {
+     switch (topology) {
+     case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+@@ -249,6 +353,23 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
          return;
      }
      std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
 +    texture_cache.SaveTracePictures();
++    {
++        using VideoCommon::ScaleTest;
++        const auto& draw_regs = maxwell3d->regs;
++        const bool has_geometry =
++            draw_regs.IsShaderConfigEnabled(Maxwell::ShaderType::Geometry);
++        const bool has_tessellation =
++            draw_regs.IsShaderConfigEnabled(Maxwell::ShaderType::Tessellation);
++        if ((has_geometry || has_tessellation) &&
++            VideoCommon::UseScaleTest(ScaleTest::SaveGeometry)) {
++            SaveGeometryInputs(*maxwell3d, *gpu_memory, buffer_cache, is_indexed);
++        }
++        if ((has_geometry && VideoCommon::UseScaleTest(ScaleTest::SkipGeometry)) ||
++            (has_tessellation && VideoCommon::UseScaleTest(ScaleTest::SkipTessellation))) {
++            return;
++        }
++    }
      // update engine as channel may be different.
      pipeline->SetEngine(maxwell3d, gpu_memory);
      attribute_handle_pipeline = nullptr;
-@@ -458,6 +460,7 @@ void RasterizerVulkan::DrawTexture() {
+@@ -458,6 +579,7 @@ void RasterizerVulkan::DrawTexture() {
      FlushWork();
  
      std::scoped_lock l{texture_cache.mutex};
@@ -375,7 +577,7 @@ index 0d4135f..de6889b 100644
      texture_cache.SynchronizeDescriptors(false);
      texture_cache.UpdateRenderTargets(false);
  
-@@ -470,6 +473,8 @@ void RasterizerVulkan::DrawTexture() {
+@@ -470,6 +592,8 @@ void RasterizerVulkan::DrawTexture() {
      const auto& texture = texture_cache.GetImageView(draw_texture_state.src_texture);
      const auto* framebuffer = texture_cache.GetFramebuffer();
  
@@ -384,7 +586,7 @@ index 0d4135f..de6889b 100644
      const bool src_rescaling = texture_cache.IsRescaling() && texture.IsRescaled();
      const bool dst_rescaling = texture_cache.IsRescaling() && framebuffer->IsRescaled();
  
-@@ -538,7 +543,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -538,7 +662,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
      }
  
      std::scoped_lock lock{texture_cache.mutex};
@@ -396,7 +598,7 @@ index 0d4135f..de6889b 100644
      const Framebuffer* const framebuffer = texture_cache.GetFramebuffer();
      const VkExtent2D render_area = framebuffer->RenderArea();
  
-@@ -682,6 +691,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -682,6 +810,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          return;
      }
  
@@ -410,7 +612,7 @@ index 0d4135f..de6889b 100644
      if (use_stencil && framebuffer->HasAspectStencilBit() && regs.stencil_front_mask != 0xFF &&
          regs.stencil_front_mask != 0) {
          Region2D dst_region = {
-@@ -691,6 +707,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -691,6 +826,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          blit_image.ClearDepthStencil(framebuffer, use_depth, regs.clear_depth,
                                       u8(regs.stencil_front_mask), regs.clear_stencil,
                                       regs.stencil_front_func_mask, dst_region);
@@ -427,7 +629,7 @@ index 0d4135f..de6889b 100644
      } else if (can_defer_clear) {
          VkClearValue ds_value{};
          ds_value.depthStencil.depth = regs.clear_depth;
-@@ -1328,6 +1354,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
+@@ -1328,6 +1473,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
          float y = static_cast<float>(regs.surface_clip.y);
          float width = (std::max)(1.0f, static_cast<float>(regs.surface_clip.width));
          float height = (std::max)(1.0f, static_cast<float>(regs.surface_clip.height));
@@ -447,7 +649,7 @@ index 0d4135f..de6889b 100644
          if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
              y += height;
              height = -height;
-@@ -1380,6 +1419,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
+@@ -1380,6 +1538,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
          if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
              y = regs.surface_clip.height - (y + height);
          }
@@ -854,10 +1056,10 @@ index 405d135..4ce1fdd 100644
      Scheduler* scheduler{};
 diff --git a/src/video_core/texture_cache/scale_test.h b/src/video_core/texture_cache/scale_test.h
 new file mode 100644
-index 0000000..f9366aa
+index 0000000..e723ef4
 --- /dev/null
 +++ b/src/video_core/texture_cache/scale_test.h
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,212 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -868,6 +1070,7 @@ index 0000000..f9366aa
 +#include <mutex>
 +#include <span>
 +#include <string>
++#include <unordered_map>
 +#include <unordered_set>
 +
 +import common.types;
@@ -888,6 +1091,10 @@ index 0000000..f9366aa
 +    AlwaysPushScale = 1u << 8,  ///< Send the scale factor to the shaders in each draw
 +    SavePictures = 1u << 9,     ///< Record what some frames draw and their images, slow
 +    PrepareScaled = 1u << 10,   ///< Set the layout of new scaled images before drawing to them
++    SkipGeometry = 1u << 11,     ///< Do not draw anything that uses a geometry shader
++    SkipTessellation = 1u << 12, ///< Do not draw anything that uses tessellation
++    PlainEmit = 1u << 13,        ///< Emit vertices without streams, read by emit_spirv.h
++    SaveGeometry = 1u << 14,     ///< Record the inputs of draws that use those shaders
 +};
 +constexpr u32 DEFAULT_SCALE_TESTS =
 +    1u | 4u | 8u | 16u | 32u | 64u | 128u | 256u | 1024u;
@@ -1004,6 +1211,52 @@ index 0000000..f9366aa
 +    u32 num_repeats = 0;
 +    u32 num_frames = 0;
 +    bool active = false;
++};
++
++/// Writes the inputs of draws with a geometry or tessellation shader to
++/// eden/log/geometry_<mask>.bin: a DRAW line for each draw, then BLOB lines followed by their bytes.
++/// Only used with the buffer cache locked.
++class GeometryRecorder {
++public:
++    /// Each kind of draw is saved a few times, as the game can move it while it is on screen
++    [[nodiscard]] bool ShouldSave(u64 key) {
++        static constexpr u32 MAX_DRAWS = 400;
++        static constexpr u64 MAX_BYTES = 48ULL << 20;
++        if (num_draws >= MAX_DRAWS || num_bytes >= MAX_BYTES) {
++            return false;
++        }
++        const u32 count = ++seen[key];
++        return count == 1 || count == 30 || count == 120 || count == 600;
++    }
++
++    void Line(const std::string& text) {
++        if (!file.is_open()) {
++            const char* const app_data = std::getenv("APPDATA");
++            file.open((app_data ? std::string{app_data} + "/eden/log/" : std::string{}) +
++                          "geometry_" + std::to_string(ScaleTestMask()) + ".bin",
++                      std::ios::out | std::ios::trunc | std::ios::binary);
++        }
++        file << text << '\n';
++    }
++
++    void Blob(const std::string& name, std::span<const u8> data) {
++        Line("BLOB " + std::to_string(data.size()) + " " + name);
++        file.write(reinterpret_cast<const char*>(data.data()),
++                   static_cast<std::streamsize>(data.size()));
++        file << '\n';
++        num_bytes += data.size();
++    }
++
++    void EndDraw() {
++        ++num_draws;
++        file.flush();
++    }
++
++private:
++    std::ofstream file;
++    std::unordered_map<u64, u32> seen;
++    u32 num_draws = 0;
++    u64 num_bytes = 0;
 +};
 +
 +/// Returns true the first time a combination of values is seen, to log each kind of event once.
