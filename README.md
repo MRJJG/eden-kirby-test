@@ -38,7 +38,8 @@ areas. At 1x, or with a mod that turns off the game's dynamic resolution, it loo
 is right with full size depth buffers (Test C), but that also makes Eden draw the whole scene at full
 size, so it is slower and does not show which part is broken.
 
-**Suspected causes:** none is confirmed in the game yet.
+**Result so far:** the three fixes below were all active in a test with `Start Eden.bat`, and the
+picture was still broken. The cause is not known yet.
 
 - **Copy barriers:** when the game changes its rendering size, Eden copies the picture between images.
   The GPU was not told to finish those copies, or texture uploads, before pixel shaders read them.
@@ -57,3 +58,10 @@ With a scaled resolution, this version records two frames about every 300 frames
 `%APPDATA%\eden\log\scale_trace_<number>.txt`. It lists the images the game draws to and reads, their
 sizes and addresses. The game can stutter for a moment while it records. Close Eden completely before
 you start another launcher.
+
+### Recording pictures
+
+`Record pictures.bat` uses the same fixes as `Start Eden.bat`. From frame 900 on, it also saves the
+images that the recorded frames draw and read, to find the step where the picture breaks. The game
+freezes for a moment each time. The file is `%APPDATA%\eden\log\scale_pictures_1021.bin`. It can be
+several hundred MB and can be deleted afterwards.

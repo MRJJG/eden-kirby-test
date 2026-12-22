@@ -348,7 +348,7 @@ index 8f751e7..b1834c4 100644
          .has_broken_unsigned_image_offsets = false,
          .has_broken_signed_operations = false,
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 0d4135f..d473f35 100644
+index 0d4135f..de6889b 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -38,6 +38,7 @@
@@ -359,7 +359,23 @@ index 0d4135f..d473f35 100644
  #include "video_core/texture_cache/texture_cache_base.h"
  #include "video_core/vulkan_common/vulkan_device.h"
  #include "video_core/vulkan_common/vulkan_wrapper.h"
-@@ -470,6 +471,8 @@ void RasterizerVulkan::DrawTexture() {
+@@ -249,6 +250,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+         return;
+     }
+     std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
++    texture_cache.SaveTracePictures();
+     // update engine as channel may be different.
+     pipeline->SetEngine(maxwell3d, gpu_memory);
+     attribute_handle_pipeline = nullptr;
+@@ -458,6 +460,7 @@ void RasterizerVulkan::DrawTexture() {
+     FlushWork();
+ 
+     std::scoped_lock l{texture_cache.mutex};
++    texture_cache.SaveTracePictures();
+     texture_cache.SynchronizeDescriptors(false);
+     texture_cache.UpdateRenderTargets(false);
+ 
+@@ -470,6 +473,8 @@ void RasterizerVulkan::DrawTexture() {
      const auto& texture = texture_cache.GetImageView(draw_texture_state.src_texture);
      const auto* framebuffer = texture_cache.GetFramebuffer();
  
@@ -368,9 +384,11 @@ index 0d4135f..d473f35 100644
      const bool src_rescaling = texture_cache.IsRescaling() && texture.IsRescaled();
      const bool dst_rescaling = texture_cache.IsRescaling() && framebuffer->IsRescaled();
  
-@@ -539,6 +542,9 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -538,7 +543,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+     }
  
      std::scoped_lock lock{texture_cache.mutex};
++    texture_cache.SaveTracePictures();
      texture_cache.UpdateRenderTargets(true);
 +    texture_cache.TraceDraw(use_color ? (use_depth ? "clear color+depth" : "clear color")
 +                                      : "clear depth/stencil",
@@ -378,7 +396,7 @@ index 0d4135f..d473f35 100644
      const Framebuffer* const framebuffer = texture_cache.GetFramebuffer();
      const VkExtent2D render_area = framebuffer->RenderArea();
  
-@@ -682,6 +688,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -682,6 +691,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          return;
      }
  
@@ -392,7 +410,7 @@ index 0d4135f..d473f35 100644
      if (use_stencil && framebuffer->HasAspectStencilBit() && regs.stencil_front_mask != 0xFF &&
          regs.stencil_front_mask != 0) {
          Region2D dst_region = {
-@@ -691,6 +704,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -691,6 +707,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          blit_image.ClearDepthStencil(framebuffer, use_depth, regs.clear_depth,
                                       u8(regs.stencil_front_mask), regs.clear_stencil,
                                       regs.stencil_front_func_mask, dst_region);
@@ -409,7 +427,7 @@ index 0d4135f..d473f35 100644
      } else if (can_defer_clear) {
          VkClearValue ds_value{};
          ds_value.depthStencil.depth = regs.clear_depth;
-@@ -1328,6 +1351,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
+@@ -1328,6 +1354,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
          float y = static_cast<float>(regs.surface_clip.y);
          float width = (std::max)(1.0f, static_cast<float>(regs.surface_clip.width));
          float height = (std::max)(1.0f, static_cast<float>(regs.surface_clip.height));
@@ -429,7 +447,7 @@ index 0d4135f..d473f35 100644
          if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
              y += height;
              height = -height;
-@@ -1380,6 +1416,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
+@@ -1380,6 +1419,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
          if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
              y = regs.surface_clip.height - (y + height);
          }
@@ -796,10 +814,10 @@ index 405d135..4ce1fdd 100644
      Scheduler* scheduler{};
 diff --git a/src/video_core/texture_cache/scale_test.h b/src/video_core/texture_cache/scale_test.h
 new file mode 100644
-index 0000000..5cc3d5b
+index 0000000..20ca22a
 --- /dev/null
 +++ b/src/video_core/texture_cache/scale_test.h
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,159 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -808,6 +826,7 @@ index 0000000..5cc3d5b
 +#include <cstdlib>
 +#include <fstream>
 +#include <mutex>
++#include <span>
 +#include <string>
 +#include <unordered_set>
 +
@@ -827,6 +846,7 @@ index 0000000..5cc3d5b
 +    RenderAreaOffset = 1u << 6, ///< Do not overwrite the scaling flags, read by emit_spirv.h
 +    CopyBarriers = 1u << 7,     ///< Make all shader stages wait for image copies and uploads
 +    AlwaysPushScale = 1u << 8,  ///< Send the scale factor to the shaders in each draw
++    SavePictures = 1u << 9,     ///< Save the images used by the recorded frames, slow
 +};
 +constexpr u32 DEFAULT_SCALE_TESTS = 1u | 4u | 8u | 16u | 32u | 64u | 128u | 256u;
 +
@@ -857,6 +877,7 @@ index 0000000..5cc3d5b
 +        static constexpr u64 NUM_FRAMES = 2;
 +        static constexpr u32 MAX_FRAMES = 60;
 +        const bool was_active = active;
++        current_frame = frame;
 +        active = frame % PERIOD < NUM_FRAMES && num_frames < MAX_FRAMES;
 +        if (active) {
 +            ++num_frames;
@@ -874,16 +895,58 @@ index 0000000..5cc3d5b
 +        }
 +        WriteRepeats();
 +        if (!file.is_open()) {
-+            const char* const app_data = std::getenv("APPDATA");
-+            const std::string folder = app_data ? std::string{app_data} + "/eden/log/" : "";
-+            file.open(folder + "scale_trace_" + std::to_string(ScaleTestMask()) + ".txt",
++            file.open(Folder() + "scale_trace_" + std::to_string(ScaleTestMask()) + ".txt",
 +                      std::ios::out | std::ios::trunc);
 +        }
 +        file << line << '\n';
 +        last_line = line;
 +    }
 +
++    /// True while the images of a frame have to be saved. The first frames are loading screens.
++    [[nodiscard]] bool IsSavingPictures() const noexcept {
++        static constexpr u64 FIRST_FRAME = 900;
++        static constexpr u32 MAX_PICTURES = 1200;
++        return active && current_frame >= FIRST_FRAME && num_pictures < MAX_PICTURES &&
++               UseScaleTest(ScaleTest::SavePictures);
++    }
++
++    /// Appends an image to eden/log/scale_pictures_<mask>.bin, a line of text and then its pixels.
++    /// Only every step-th pixel of every step-th row is saved.
++    void WritePicture(const char* usage, const std::string& name, std::span<const u8> data,
++                      u32 bytes_per_pixel, u32 row_length, u32 width, u32 height, u32 step) {
++        if (!pictures.is_open()) {
++            pictures.open(Folder() + "scale_pictures_" + std::to_string(ScaleTestMask()) + ".bin",
++                          std::ios::out | std::ios::trunc | std::ios::binary);
++        }
++        std::string pixels;
++        u32 num_rows = 0;
++        for (u32 y = 0; y < height; y += step, ++num_rows) {
++            for (u32 x = 0; x < width; x += step) {
++                const size_t offset =
++                    (static_cast<size_t>(y) * row_length + x) * bytes_per_pixel;
++                if (offset + bytes_per_pixel > data.size()) {
++                    return;
++                }
++                pixels.append(reinterpret_cast<const char*>(data.data() + offset),
++                              bytes_per_pixel);
++            }
++        }
++        const u32 num_columns = (width + step - 1) / step;
++        const std::string number = std::to_string(num_pictures++);
++        Write("picture " + number + " " + usage + " " + name);
++        pictures << "PICTURE " << number << " frame " << current_frame << ' ' << usage << " bytes "
++                 << bytes_per_pixel << " size " << num_columns << ' ' << num_rows << ' ' << name
++                 << '\n';
++        pictures.write(pixels.data(), static_cast<std::streamsize>(pixels.size()));
++        pictures.flush();
++    }
++
 +private:
++    [[nodiscard]] static std::string Folder() {
++        const char* const app_data = std::getenv("APPDATA");
++        return app_data ? std::string{app_data} + "/eden/log/" : "";
++    }
++
 +    void WriteRepeats() {
 +        if (num_repeats != 0) {
 +            file << "  (repeated " << num_repeats << " more times)\n";
@@ -892,6 +955,9 @@ index 0000000..5cc3d5b
 +    }
 +
 +    std::ofstream file;
++    std::ofstream pictures;
++    u64 current_frame = 0;
++    u32 num_pictures = 0;
 +    std::string last_line;
 +    u32 num_repeats = 0;
 +    u32 num_frames = 0;
@@ -912,7 +978,7 @@ index 0000000..5cc3d5b
 +
 +} // namespace VideoCommon
 diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
-index 732e790..aa69d00 100644
+index 732e790..6a117f5 100644
 --- a/src/video_core/texture_cache/texture_cache.h
 +++ b/src/video_core/texture_cache/texture_cache.h
 @@ -17,8 +17,10 @@
@@ -926,17 +992,19 @@ index 732e790..aa69d00 100644
  #include "video_core/texture_cache/texture_cache_base.h"
  #include "video_core/texture_cache/util.h"
  #include "video_core/textures/decoders.h"
-@@ -188,6 +190,9 @@ void TextureCache<P>::TickFrame() {
+@@ -188,6 +190,11 @@ void TextureCache<P>::TickFrame() {
  
      runtime.TickFrame();
      ++frame_tick;
 +    if (Settings::values.resolution_info.active) {
 +        scale_trace.TickFrame(frame_tick);
++        trace_images.clear();
++        saved_trace_ticks.clear();
 +    }
  
      if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
          for (auto& buffer : async_buffers_death_ring) {
-@@ -248,18 +253,9 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
+@@ -248,18 +255,9 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
          return;
      }
  
@@ -957,7 +1025,7 @@ index 732e790..aa69d00 100644
          return;
      }
      const u32 depth_bit = 1u << NUM_RT;
-@@ -279,9 +275,6 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
+@@ -279,9 +277,6 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
                      continue;
              }
  
@@ -967,7 +1035,7 @@ index 732e790..aa69d00 100644
              const ImageId view_image_id = slot_image_views[view.id].image_id;
              {
                  bool is_continue = false;
-@@ -298,9 +291,6 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
+@@ -298,9 +293,6 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
          return false;
      }();
  
@@ -977,7 +1045,7 @@ index 732e790..aa69d00 100644
      if (requires_barrier) {
          runtime.BarrierFeedbackLoop();
      }
-@@ -344,26 +334,14 @@ void TextureCache<P>::SynchronizeDescriptors(bool compute) {
+@@ -344,26 +336,14 @@ void TextureCache<P>::SynchronizeDescriptors(bool compute) {
          const bool linked_tsc = kepler_compute->launch_description.linked_tsc;
          const u32 tic_limit = kepler_compute->regs.tic.limit;
          const u32 tsc_limit = linked_tsc ? tic_limit : kepler_compute->regs.tsc.limit;
@@ -1008,7 +1076,7 @@ index 732e790..aa69d00 100644
      }
  }
  
-@@ -463,36 +441,119 @@ bool TextureCache<P>::RescaleRenderTargets() {
+@@ -463,36 +443,183 @@ bool TextureCache<P>::RescaleRenderTargets() {
      return rescaled;
  }
  
@@ -1067,6 +1135,70 @@ index 732e790..aa69d00 100644
 +        line += (view.blacklist ? "\n    write " : "\n    read  ") + describe(view.id);
 +    }
 +    scale_trace.Write(line);
++
++    if (!scale_trace.IsSavingPictures() || !std::string_view{name}.starts_with("draw")) {
++        return;
++    }
++    const auto add_image = [this](ImageViewId view_id, bool is_target) {
++        if (!view_id || view_id == NULL_IMAGE_VIEW_ID) {
++            return;
++        }
++        const ImageViewBase& view = slot_image_views[view_id];
++        if (view.IsBuffer() || !view.image_id || view.image_id == NULL_IMAGE_ID) {
++            return;
++        }
++        const ImageBase& image = slot_images[view.image_id];
++        const auto& info = image.info;
++        // Only 2D images drawn by the game that are not too small to be useful
++        if (info.type != ImageType::e2D || info.num_samples != 1 || info.resources.levels != 1 ||
++            info.resources.layers != 1 || info.size.height < 100 ||
++            False(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::Rescaled))) {
++            return;
++        }
++        for (auto& [image_id, was_target] : trace_images) {
++            if (image_id == view.image_id) {
++                was_target |= is_target;
++                return;
++            }
++        }
++        trace_images.emplace_back(view.image_id, is_target);
++    };
++    for (const ImageViewInOut& view : views) {
++        add_image(view.id, false);
++    }
++    if (has_targets) {
++        for (const ImageViewId view_id : render_targets.color_buffer_ids) {
++            add_image(view_id, true);
++        }
++        add_image(render_targets.depth_buffer_id, true);
++    }
++}
++
++template <class P>
++void TextureCache<P>::SaveTracePictures() {
++    if (trace_images.empty() || !maxwell3d->dirty.flags[Dirty::RenderTargets]) {
++        return;
++    }
++    const auto images = std::move(trace_images);
++    trace_images.clear();
++    for (const auto& [image_id, is_target] : images) {
++        Image& image = slot_images[image_id];
++        const auto saved = saved_trace_ticks.find(image_id);
++        if (!is_target && saved != saved_trace_ticks.end() &&
++            saved->second == image.modification_tick) {
++            continue;
++        }
++        saved_trace_ticks[image_id] = image.modification_tick;
++        const std::string name = TraceName(image_id);
++        const u32 step = True(image.flags & ImageFlagBits::Rescaled) ? 2 : 1;
++        const auto copies = FullDownloadCopies(image.info);
++        auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes);
++        image.DownloadMemory(map, copies);
++        runtime.Finish();
++        scale_trace.WritePicture(is_target ? "drawn" : "read", name, map.mapped_span,
++                                 BytesPerBlock(image.info.format), copies[0].buffer_row_length,
++                                 image.info.size.width, image.info.size.height, step);
++    }
 +}
 +
 +template <class P>
@@ -1145,7 +1277,7 @@ index 732e790..aa69d00 100644
      rt_active_mask = 0;
      rt_image_id = {};
      for (size_t i = 0; i < rt_image_id.size(); ++i) {
-@@ -812,6 +873,13 @@ bool TextureCache<P>::BlitImage(const Tegra::Engines::Fermi2D::Surface& dst,
+@@ -812,6 +939,13 @@ bool TextureCache<P>::BlitImage(const Tegra::Engines::Fermi2D::Surface& dst,
          scale_region(dst_region);
      }
  
@@ -1159,7 +1291,7 @@ index 732e790..aa69d00 100644
      // Always call this after src_framebuffer_id was queried, as the address might be invalidated.
      Framebuffer* const dst_framebuffer = &slot_framebuffers[dst_framebuffer_id];
      if constexpr (FRAMEBUFFER_BLITS) {
-@@ -864,6 +932,9 @@ std::pair<typename P::ImageView*, bool> TextureCache<P>::TryFindFramebufferImage
+@@ -864,6 +998,9 @@ std::pair<typename P::ImageView*, bool> TextureCache<P>::TryFindFramebufferImage
      }();
  
      const auto GetImageViewForFramebuffer = [&](ImageId image_id) {
@@ -1169,7 +1301,7 @@ index 732e790..aa69d00 100644
          ImageViewInfo info{ImageViewType::e2D, view_format};
          if (config.blending == Tegra::BlendMode::Opaque) {
              info.x_source = static_cast<u8>(SwizzleSource::R);
-@@ -1306,6 +1377,10 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
+@@ -1306,6 +1443,10 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
      if (Settings::values.resolution_info.downscale && !image.info.downscaleable) {
          return false;
      }
@@ -1180,7 +1312,7 @@ index 732e790..aa69d00 100644
      if (True(image.flags & (ImageFlagBits::Rescaled | ImageFlagBits::CheckingRescalable))) {
          return true;
      }
-@@ -1327,6 +1402,7 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
+@@ -1327,6 +1468,7 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
  
  template <class P>
  void TextureCache<P>::InvalidateScale(Image& image) {
@@ -1188,7 +1320,7 @@ index 732e790..aa69d00 100644
      if (image.scale_tick <= frame_tick) {
          image.scale_tick = frame_tick + 1;
      }
-@@ -1532,6 +1608,11 @@ template <class P>
+@@ -1532,6 +1674,11 @@ template <class P>
  bool TextureCache<P>::ScaleUp(Image& image) {
      const bool has_copy = image.HasScaled();
      const bool rescaled = image.ScaleUp();
@@ -1200,7 +1332,7 @@ index 732e790..aa69d00 100644
      if (!has_copy && image.HasScaled()) {
          total_used_memory += GetScaledImageSizeBytes(image);
      }
-@@ -1545,6 +1626,11 @@ bool TextureCache<P>::ScaleUp(Image& image) {
+@@ -1545,6 +1692,11 @@ bool TextureCache<P>::ScaleUp(Image& image) {
  template <class P>
  bool TextureCache<P>::ScaleDown(Image& image) {
      const bool rescaled = image.ScaleDown();
@@ -1212,7 +1344,7 @@ index 732e790..aa69d00 100644
      if (!rescaled) {
          return false;
      }
-@@ -1783,6 +1869,12 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
+@@ -1783,6 +1935,12 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
          DeleteImage(copy_object.id);
      }
  
@@ -1225,7 +1357,16 @@ index 732e790..aa69d00 100644
      RegisterImage(new_image_id);
      return new_image_id;
  }
-@@ -2631,6 +2723,11 @@ void TextureCache<P>::CopyImage(ImageId dst_id, ImageId src_id, std::vector<Imag
+@@ -2375,6 +2533,8 @@ void TextureCache<P>::UntrackImage(ImageBase& image, ImageId image_id) {
+ template <class P>
+ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
+     ImageBase& image = slot_images[image_id];
++    std::erase_if(trace_images, [image_id](const auto& entry) { return entry.first == image_id; });
++    saved_trace_ticks.erase(image_id);
+     // Unmaps and overlap joins can delete an image mid-decode; its id may be reused.
+     // Check every pending decode: a second decode may still be queued after the
+     // first one finished and cleared IsDecoding.
+@@ -2631,6 +2791,11 @@ void TextureCache<P>::CopyImage(ImageId dst_id, ImageId src_id, std::vector<Imag
              }
          }
      }
@@ -1237,7 +1378,7 @@ index 732e790..aa69d00 100644
      const auto dst_format_type = GetFormatType(dst.info.format);
      const auto src_format_type = GetFormatType(src.info.format);
      if (src_format_type == dst_format_type) {
-@@ -2641,6 +2738,12 @@ void TextureCache<P>::CopyImage(ImageId dst_id, ImageId src_id, std::vector<Imag
+@@ -2641,6 +2806,12 @@ void TextureCache<P>::CopyImage(ImageId dst_id, ImageId src_id, std::vector<Imag
          }
          return runtime.CopyImage(dst, src, copies);
      }
@@ -1251,7 +1392,7 @@ index 732e790..aa69d00 100644
      UNIMPLEMENTED_IF(src.info.type != ImageType::e2D);
      if (runtime.ShouldReinterpret(dst, src)) {
 diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/texture_cache/texture_cache_base.h
-index 61eba97..ff50a4e 100644
+index 61eba97..2fbfbb5 100644
 --- a/src/video_core/texture_cache/texture_cache_base.h
 +++ b/src/video_core/texture_cache/texture_cache_base.h
 @@ -30,6 +30,7 @@
@@ -1262,12 +1403,16 @@ index 61eba97..ff50a4e 100644
  #include "video_core/texture_cache/types.h"
  #include "video_core/textures/texture.h"
  
-@@ -255,6 +256,14 @@ public:
+@@ -255,6 +256,18 @@ public:
  
      [[nodiscard]] bool IsRescaling() const noexcept;
  
 +    /// Writes the current targets and the given images to the scale trace
 +    void TraceDraw(const char* name, std::span<const ImageViewInOut> views, bool has_targets);
++
++    /// Saves the images of the previous draws when the game is about to change its render targets.
++    /// Waits for the GPU, call it before a draw is set up.
++    void SaveTracePictures();
 +
 +    /// Changes each time the scale of an image changes, which deletes the views of that image
 +    [[nodiscard]] u64 ScaleSerial() const noexcept {
@@ -1277,7 +1422,7 @@ index 61eba97..ff50a4e 100644
      [[nodiscard]] bool IsRescaling(const ImageViewBase& image_view) const noexcept;
  
      /// Create channel state.
-@@ -423,7 +432,11 @@ private:
+@@ -423,7 +436,11 @@ private:
  
      bool ImageCanRescale(ImageBase& image);
      void InvalidateScale(Image& image);
@@ -1289,7 +1434,7 @@ index 61eba97..ff50a4e 100644
      bool ScaleDown(Image& image);
      u64 GetScaledImageSizeBytes(const ImageBase& image);
  
-@@ -443,10 +456,6 @@ private:
+@@ -443,10 +460,6 @@ private:
      u32 rt_active_mask = 0;
      std::array<ImageId, 8> rt_image_id{};
      ImageId rt_depth_image_id{};
@@ -1300,12 +1445,16 @@ index 61eba97..ff50a4e 100644
      FramebufferId last_framebuffer_id{};
      u64 last_framebuffer_serial = 0;
  
-@@ -457,6 +466,8 @@ private:
+@@ -457,6 +470,12 @@ private:
      DAddr virtual_invalid_space{};
  
      bool has_deleted_images = false;
 +    u64 scale_serial = 0;
 +    ScaleTrace scale_trace;
++    /// Images used by the draws since the last saved pictures, and if they were drawn to
++    std::vector<std::pair<ImageId, bool>> trace_images;
++    /// Modification ticks of the images saved in this frame
++    ::Common::unordered_map<ImageId, u64> saved_trace_ticks;
      bool is_rescaling = false;
      u64 total_used_memory = 0;
      u64 minimum_memory;
