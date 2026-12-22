@@ -34,34 +34,27 @@ answer when only the textures changed; it now checks each draw. This was not the
 **Problem:** on Vulkan at 0.5x, the title screen shows pieces of the scene in wrong places and black
 areas. At 1x, or with a mod that turns off the game's dynamic resolution, it looks right.
 
-**What tests showed:** earlier fixes for scaling and copying depth buffers did not help. The picture
-is right with full size depth buffers (Test C), but that also makes Eden draw the whole scene at full
-size, so it is slower and does not show which part is broken.
+**What the recorded pictures show:** in the broken frames, most of the scene is already missing from
+the first pass that draws it, although its depth buffer was just cleared. The missing parts are blocks
+of about 8x4 pixels or larger areas.
 
-**Result so far:** the three fixes below were all active in a test with `Start Eden.bat`, and the
-picture was still broken. The cause is not known yet.
+**Likely cause:** when Eden makes the 0.5x copy of an image with a draw, it never told the driver that
+the new image had no valid contents yet. The driver's hidden depth data could then start as garbage and
+reject parts of the scene. The game's dynamic resolution makes new depth buffers all the time. Images
+at 1x were set up correctly.
 
-- **Copy barriers:** when the game changes its rendering size, Eden copies the picture between images.
-  The GPU was not told to finish those copies, or texture uploads, before pixel shaders read them.
-- **Shader flags:** some draws overwrote the flags that tell a shader which textures are scaled.
-- **Scale factor:** shaders got the scale factor only when it changed. It is now sent for each draw.
+**Fix (not confirmed in the game yet):** new scaled images are set up before they are drawn to.
 
-| Launcher | Copy barriers | Shader flags | Scale factor | Earlier depth fixes | Full size depth |
-| --- | --- | --- | --- | --- | --- |
-| `Start Eden.bat` | yes | yes | yes | yes | no |
-| `Test A - copy barrier fix only.bat` | yes | no | no | no | no |
-| `Test B - shader flags fix only.bat` | no | yes | no | no | no |
-| `Test C - full size depth.bat` | no | no | no | no | yes |
-| `Test D - scale factor fix only.bat` | no | no | yes | no | no |
+| Launcher | New fix | Earlier experimental scaling fixes |
+| --- | --- | --- |
+| `Start Eden.bat` | yes | yes |
+| `Test E - new depth fix only.bat` | yes | no |
 
-With a scaled resolution, this version records two frames about every 300 frames in
-`%APPDATA%\eden\log\scale_trace_<number>.txt`. It lists the images the game draws to and reads, their
-sizes and addresses. The game can stutter for a moment while it records. Close Eden completely before
-you start another launcher.
+Close Eden completely before you start another launcher.
 
 ### Recording pictures
 
-`Record pictures.bat` uses the same fixes as `Start Eden.bat`. From frame 900 on, it also saves the
-images that the recorded frames draw and read, to find the step where the picture breaks. The game
-freezes for a moment each time. The file is `%APPDATA%\eden\log\scale_pictures_1021.bin`. It can be
-several hundred MB and can be deleted afterwards.
+`Record pictures.bat` uses the same fixes as `Start Eden.bat`. It also records two frames about every
+300 frames: what they draw, and from frame 900 on also their images. The game freezes for a moment each
+time. The files are `scale_trace_2045.txt` and `scale_pictures_2045.bin` in `%APPDATA%\eden\log`. They
+can take several hundred MB and can be deleted afterwards.

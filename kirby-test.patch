@@ -463,7 +463,7 @@ index 0d4135f..de6889b 100644
          scissor.offset.x = static_cast<int32_t>(x);
          scissor.offset.y = static_cast<int32_t>(y);
 diff --git a/src/video_core/renderer_vulkan/vk_texture_cache.cpp b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
-index 759a68c..03534a4 100644
+index 759a68c..35392ce 100644
 --- a/src/video_core/renderer_vulkan/vk_texture_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
 @@ -29,6 +29,7 @@
@@ -633,7 +633,47 @@ index 759a68c..03534a4 100644
      flags |= ImageFlagBits::Rescaled;
      has_scaled = true;
      if (!scaled_image) {
-@@ -2487,6 +2551,11 @@ bool Image::ScaleDown(bool ignore) {
+@@ -2459,6 +2523,39 @@ bool Image::ScaleUp(bool ignore) {
+         scaled_image = MakeImage(runtime->device, runtime->memory_allocator, scaled_info,
+                                  runtime->ViewFormats(info.format));
+         ignore = false;
++        // Scaling with a blit command discards the old contents and sets the layout. Scaling with a
++        // draw expects an image that is ready to be used. Without this, the driver never sets up
++        // the metadata of a new depth buffer and draws can fail the depth test against garbage.
++        if (NeedsScaleHelper() &&
++            VideoCommon::UseScaleTest(VideoCommon::ScaleTest::PrepareScaled)) {
++            if (VideoCommon::IsNewScaleEvent('I', info.format)) {
++                LOG_INFO(Render_Vulkan, "[scale] prepared new scaled image: {} {}x{}", info.format,
++                         info.size.width, info.size.height);
++            }
++            const VkImageMemoryBarrier barrier{
++                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++                .pNext = nullptr,
++                .srcAccessMask = VK_ACCESS_NONE,
++                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .image = *scaled_image,
++                .subresourceRange{
++                    .aspectMask = ImageAspectMask(info.format),
++                    .baseMipLevel = 0,
++                    .levelCount = VK_REMAINING_MIP_LEVELS,
++                    .baseArrayLayer = 0,
++                    .layerCount = VK_REMAINING_ARRAY_LAYERS,
++                },
++            };
++            scheduler->RequestOutsideRenderPassOperationContext();
++            scheduler->Record([barrier](vk::CommandBuffer cmdbuf) {
++                cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
++                                       vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, barrier);
++            });
++        }
+     }
+     current_image = &Image::scaled_image;
+     if (ignore) {
+@@ -2487,6 +2584,11 @@ bool Image::ScaleDown(bool ignore) {
          return false;
      }
      ASSERT(info.type != ImageType::Linear);
@@ -645,7 +685,7 @@ index 759a68c..03534a4 100644
      flags &= ~ImageFlagBits::Rescaled;
      current_image = &Image::original_image;
      if (ignore) {
-@@ -2507,8 +2576,70 @@ bool Image::ScaleDown(bool ignore) {
+@@ -2507,8 +2609,70 @@ bool Image::ScaleDown(bool ignore) {
      return true;
  }
  
@@ -716,7 +756,7 @@ index 759a68c..03534a4 100644
      static constexpr auto BLIT_OPERATION = Tegra::Engines::Fermi2D::Operation::SrcCopy;
      const bool is_color{aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT};
      const bool is_bilinear{is_color && !IsPixelFormatInteger(info.format)};
-@@ -2519,11 +2650,13 @@ bool Image::BlitScaleHelper(bool scale_up) {
+@@ -2519,11 +2683,13 @@ bool Image::BlitScaleHelper(bool scale_up) {
      const auto& resolution = runtime->resolution;
      const u32 scaled_width = resolution.ScaleUp(info.size.width);
      const u32 scaled_height = is_2d ? resolution.ScaleUp(info.size.height) : info.size.height;
@@ -735,7 +775,7 @@ index 759a68c..03534a4 100644
      }
  
      const auto [samples_x, samples_y] = VideoCommon::SamplesLog2(info.num_samples);
-@@ -2539,43 +2672,28 @@ bool Image::BlitScaleHelper(bool scale_up) {
+@@ -2539,43 +2705,28 @@ bool Image::BlitScaleHelper(bool scale_up) {
          .start = {0, 0},
          .end = {s32(dst_width), s32(dst_height)},
      };
@@ -814,10 +854,10 @@ index 405d135..4ce1fdd 100644
      Scheduler* scheduler{};
 diff --git a/src/video_core/texture_cache/scale_test.h b/src/video_core/texture_cache/scale_test.h
 new file mode 100644
-index 0000000..20ca22a
+index 0000000..f9366aa
 --- /dev/null
 +++ b/src/video_core/texture_cache/scale_test.h
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,161 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -846,9 +886,11 @@ index 0000000..20ca22a
 +    RenderAreaOffset = 1u << 6, ///< Do not overwrite the scaling flags, read by emit_spirv.h
 +    CopyBarriers = 1u << 7,     ///< Make all shader stages wait for image copies and uploads
 +    AlwaysPushScale = 1u << 8,  ///< Send the scale factor to the shaders in each draw
-+    SavePictures = 1u << 9,     ///< Save the images used by the recorded frames, slow
++    SavePictures = 1u << 9,     ///< Record what some frames draw and their images, slow
++    PrepareScaled = 1u << 10,   ///< Set the layout of new scaled images before drawing to them
 +};
-+constexpr u32 DEFAULT_SCALE_TESTS = 1u | 4u | 8u | 16u | 32u | 64u | 128u | 256u;
++constexpr u32 DEFAULT_SCALE_TESTS =
++    1u | 4u | 8u | 16u | 32u | 64u | 128u | 256u | 1024u;
 +
 +[[nodiscard]] inline u32 ScaleTestMask() {
 +    static const u32 mask = [] {
@@ -878,7 +920,8 @@ index 0000000..20ca22a
 +        static constexpr u32 MAX_FRAMES = 60;
 +        const bool was_active = active;
 +        current_frame = frame;
-+        active = frame % PERIOD < NUM_FRAMES && num_frames < MAX_FRAMES;
++        active = UseScaleTest(ScaleTest::SavePictures) && frame % PERIOD < NUM_FRAMES &&
++                 num_frames < MAX_FRAMES;
 +        if (active) {
 +            ++num_frames;
 +            Write("==== frame " + std::to_string(frame));
@@ -906,8 +949,7 @@ index 0000000..20ca22a
 +    [[nodiscard]] bool IsSavingPictures() const noexcept {
 +        static constexpr u64 FIRST_FRAME = 900;
 +        static constexpr u32 MAX_PICTURES = 1200;
-+        return active && current_frame >= FIRST_FRAME && num_pictures < MAX_PICTURES &&
-+               UseScaleTest(ScaleTest::SavePictures);
++        return active && current_frame >= FIRST_FRAME && num_pictures < MAX_PICTURES;
 +    }
 +
 +    /// Appends an image to eden/log/scale_pictures_<mask>.bin, a line of text and then its pixels.
