@@ -34,22 +34,26 @@ answer when only the textures changed; it now checks each draw. This was not the
 **Problem:** on Vulkan at 0.5x, the title screen shows pieces of the scene in wrong places and black
 areas. At 1x, or with a mod that turns off the game's dynamic resolution, it looks right.
 
-**What tests showed:** the picture is right when depth buffers are kept at full size (Test C), but the
-game runs slower. So the problem is in the scaled depth buffers.
+**What tests showed:** earlier fixes for scaling and copying depth buffers did not help. The picture
+is right with full size depth buffers (Test C), but that also makes Eden draw the whole scene at full
+size, so it is slower and does not show which part is broken.
 
-**Suspected causes:** neither is confirmed in the game yet.
+**Suspected causes:** none is confirmed in the game yet.
 
-- **Depth scaling:** Intel's Windows driver cannot scale depth images directly, so Eden scales them
-  with a draw. That draw read the new, empty image instead of the original one.
-- **Depth copies:** the game changes its rendering size all the time, and Eden copies depth between
-  images of different sizes. Intel's driver may return wrong values for depth that was not drawn.
+- **Copy barriers:** when the game changes its rendering size, Eden copies the picture between images.
+  The GPU was not told to finish those copies, or texture uploads, before pixel shaders read them.
+- **Shader flags:** some draws overwrote the flags that tell a shader which textures are scaled.
+- **Scale factor:** shaders got the scale factor only when it changed. It is now sent for each draw.
 
-| Launcher | Depth scaling fix | Depth copy fix | Depth buffers kept at full size |
-| --- | --- | --- | --- |
-| `Start Eden.bat` | yes | yes | no |
-| `Test A - depth scaling fix only.bat` | yes | no | no |
-| `Test B - depth copy fix only.bat` | no | yes | no |
-| `Test C - full size depth.bat` | no | no | yes |
+| Launcher | Copy barriers | Shader flags | Scale factor | Earlier depth fixes | Full size depth |
+| --- | --- | --- | --- | --- | --- |
+| `Start Eden.bat` | yes | yes | yes | yes | no |
+| `Test A - copy barrier fix only.bat` | yes | no | no | no | no |
+| `Test B - shader flags fix only.bat` | no | yes | no | no | no |
+| `Test C - full size depth.bat` | no | no | no | no | yes |
+| `Test D - scale factor fix only.bat` | no | no | yes | no | no |
 
-With a scaled resolution, this version also writes lines with `[scale]` to Eden's log. They show
-whether the game runs into these problems. Close Eden completely before you start another launcher.
+With a scaled resolution, this version records two frames about every 300 frames in
+`%APPDATA%\eden\log\scale_trace_<number>.txt`. It lists the images the game draws to and reads, their
+sizes and addresses. The game can stutter for a moment while it records. Close Eden completely before
+you start another launcher.
