@@ -1,6 +1,6 @@
 # Eden with fixes for Kirby's Return to Dream Land Deluxe on Intel graphics
 
-This is Eden 8aeb5cdd3d with the changes in `kirby-test.patch`.
+This is Eden 8aeb5cdd3d with the changes in `kirby-test.patch`, built with the PGO profile from Eden.
 
 **Problem:** on Vulkan with Intel's Windows driver, the edges of the characters are broken up
 with pixels of the wrong color.
@@ -53,9 +53,11 @@ probably hair. All launchers include the fixes above.
 | `Test F - hide hair strips.bat` | hides everything drawn with a geometry shader |
 | `Test G - simple geometry.bat` | uses simpler geometry shader instructions, a possible fix |
 | `Test H - hide tessellation.bat` | hides everything drawn with tessellation |
-| `Record geometry.bat` | records the numbers the game gives to those draws |
+| `Test I - wait around hair.bat` | waits for the graphics chip before and after each geometry shader draw, slow |
+| `Record geometry.bat` | records what the game gives to those draws and what the graphics chip receives |
 
 Close Eden completely before you start another launcher.
 
-`Record geometry.bat` writes `geometry_17408.bin` to `%APPDATA%\eden\log`, about 50 MB at most. It
-contains game data, so do not share it publicly. It can be deleted afterwards.
+`Record geometry.bat` writes `geometry_17408.bin` and `geometry_shaders_17408.bin` to
+`%APPDATA%\eden\log`, usually 100 MB at most. They contain game data, so do not share them publicly.
+They can be deleted afterwards.

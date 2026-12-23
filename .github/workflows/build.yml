@@ -10,6 +10,9 @@ permissions:
 
 env:
   EDEN_COMMIT: 8aeb5cdd3d727b3040d5da1f230b005f35a3c577
+  # Eden's own profile for PGO builds, https://github.com/Eden-CI/PGO
+  PGO_VERSION: v112126
+  PGO_SHA256: 29afea4f193b6cb8a8136849bd8a73a56fb9762461f772b9ee3492886b039ded
 
 jobs:
   windows:
@@ -58,11 +61,23 @@ jobs:
           path: eden/.cache
           key: cpm-${{ env.EDEN_COMMIT }}
 
-      # Same settings as Eden's own Windows clang build, without PGO
+      - name: Get Eden's PGO profile
+        run: |
+          set -e
+          curl -fL --retry 3 -o eden.profdata \
+            "https://github.com/Eden-CI/PGO/releases/download/$PGO_VERSION/eden.profdata"
+          echo "$PGO_SHA256  eden.profdata" | sha256sum -c -
+          # Stops here if this compiler can't read the profile
+          echo 'int main() { return 0; }' > pgo_test.cpp
+          clang++ -O3 -fprofile-use="$(cygpath -m "$PWD/eden.profdata")" -c pgo_test.cpp -o pgo_test.o
+
+      # Same settings as Eden's own Windows clang PGO build
       - name: Configure
         run: |
           cd eden
-          FLAGS="-march=x86-64-v3 -mtune=generic -O3"
+          PROFILE="$(cygpath -m "$PWD/../eden.profdata")"
+          FLAGS="-march=x86-64-v3 -mtune=generic -O3 -fprofile-use=$PROFILE"
+          FLAGS="$FLAGS -Wno-backend-plugin -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
