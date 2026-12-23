@@ -40,13 +40,18 @@ new image had no valid contents yet. The game's dynamic resolution makes new dep
 **Fix (confirmed in the game):** new scaled images are set up before they are drawn to. This fix alone
 is enough, so `Start Eden.bat` no longer turns on the earlier experimental scaling fixes.
 
-## Stretched ghost heads in Luigi's Mansion 3 (being investigated)
+## Stretched ghost heads in Luigi's Mansion 3 (fix being tested)
 
 **Problem:** the heads of some ghosts turn into huge colored triangles.
 
-**Known so far:** a geometry shader makes thin fur strips from the edges of an animated model. Waiting for
-the graphics chip before those draws (Test L) removes the problem. A barrier, or sending the draws on their
-own without waiting, does not. The cause is not known yet. All launchers include the fixes above.
+**Cause:** a geometry shader makes thin fur strips from the edges of an animated model. With Intel's
+Windows driver, those strips can get data from other draws when they are submitted while the graphics chip
+is still busy with earlier work. This also happens in a small test program without Eden. Barriers and
+semaphores do not prevent it.
+
+**Fix (works in the test program, not confirmed in the game yet):** with that driver, work that contains
+geometry shader draws is only submitted once the graphics chip has finished everything before it. Eden keeps
+preparing the next work in the meantime.
 
 **Also fixed:** when Eden's upload buffer wrapped around while its start was still in use, a later upload
 could overwrite data the graphics chip was still reading. It is not known if this caused a visible error.
@@ -54,9 +59,8 @@ could overwrite data the graphics chip was still reading. It is not known if thi
 | Launcher | What it changes |
 | --- | --- |
 | `Start Eden.bat` | nothing, for normal play |
-| `Test L - wait before hair.bat` | only waits before those draws |
-| `Test M - pause before hair.bat` | pauses Eden 8 ms before those draws, without waiting for the graphics chip, slow |
-| `Test N - wait for driver only.bat` | sends earlier work and waits until the driver has accepted it, not until it is done |
+| `Test L - wait before hair.bat` | also stops Eden before each of those draws, slow |
+| `Test O - never overlap.bat` | does the same for all work, not only geometry shader draws |
 | `Record geometry.bat` | records what the game gives to those draws and what the graphics chip receives |
 
 Close Eden completely before you start another launcher.
