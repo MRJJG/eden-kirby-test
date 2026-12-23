@@ -44,17 +44,19 @@ is enough, so `Start Eden.bat` no longer turns on the earlier experimental scali
 
 **Problem:** the heads of some ghosts turn into huge colored triangles.
 
-**Known so far:** a geometry shader makes thin fur strips from the edges of an animated model. The buffers
-and shaders given to the graphics chip are correct, and waiting around those draws (Test I) removes the
-problem, so it depends on timing. All launchers include the fixes above.
+**Known so far:** a geometry shader makes thin fur strips from the edges of an animated model. Waiting for
+the graphics chip before those draws (Test L) removes the problem. A barrier, or sending the draws on their
+own without waiting, does not. The cause is not known yet. All launchers include the fixes above.
+
+**Also fixed:** when Eden's upload buffer wrapped around while its start was still in use, a later upload
+could overwrite data the graphics chip was still reading. It is not known if this caused a visible error.
 
 | Launcher | What it changes |
 | --- | --- |
 | `Start Eden.bat` | nothing, for normal play |
-| `Test I - wait around hair.bat` | waits for the graphics chip before and after each geometry shader draw, slow |
-| `Test J - barrier around hair.bat` | only adds a barrier around those draws, the lightest |
-| `Test K - submit hair alone.bat` | sends those draws to the graphics chip on their own, without waiting |
 | `Test L - wait before hair.bat` | only waits before those draws |
+| `Test M - pause before hair.bat` | pauses Eden 8 ms before those draws, without waiting for the graphics chip, slow |
+| `Test N - wait for driver only.bat` | sends earlier work and waits until the driver has accepted it, not until it is done |
 | `Record geometry.bat` | records what the game gives to those draws and what the graphics chip receives |
 
 Close Eden completely before you start another launcher.
