@@ -45,13 +45,12 @@ is enough, so `Start Eden.bat` no longer turns on the earlier experimental scali
 **Problem:** the heads of some ghosts turn into huge colored triangles.
 
 **Cause:** a geometry shader makes thin fur strips from the edges of an animated model. With Intel's
-Windows driver, those strips can get data from other draws when they are submitted while the graphics chip
-is still busy with earlier work. This also happens in a small test program without Eden. Barriers and
-semaphores do not prevent it.
+Windows driver, those strips can use vertices left over from an earlier draw with a geometry shader. A
+small test program without Eden shows the same spikes. Barriers do not prevent it.
 
-**Fix (works in the test program, not confirmed in the game yet):** with that driver, work that contains
-geometry shader draws is only submitted once the graphics chip has finished everything before it. Eden keeps
-preparing the next work in the meantime.
+**Fix (works in the test program, not confirmed in the game yet):** with that driver, such a draw is first
+done once with an empty drawing area, which shows nothing. Anything left over then belongs to the same draw.
+Draws that also write to memory are not changed.
 
 **Also fixed:** when Eden's upload buffer wrapped around while its start was still in use, a later upload
 could overwrite data the graphics chip was still reading. It is not known if this caused a visible error.
@@ -59,8 +58,8 @@ could overwrite data the graphics chip was still reading. It is not known if thi
 | Launcher | What it changes |
 | --- | --- |
 | `Start Eden.bat` | nothing, for normal play |
+| `Test P - hair alone.bat` | also gives each of those draws its own submission on an idle graphics chip |
 | `Test L - wait before hair.bat` | also stops Eden before each of those draws, slow |
-| `Test O - never overlap.bat` | does the same for all work, not only geometry shader draws |
 | `Record geometry.bat` | records what the game gives to those draws and what the graphics chip receives |
 
 Close Eden completely before you start another launcher.
