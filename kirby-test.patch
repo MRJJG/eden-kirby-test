@@ -155,6 +155,46 @@ index 867b487..112e7c2 100644
      texture_cache/texture_cache.cpp
      texture_cache/texture_cache.h
      texture_cache/texture_cache_base.h
+diff --git a/src/video_core/buffer_cache/usage_tracker.h b/src/video_core/buffer_cache/usage_tracker.h
+index cb31a57..fa770bf 100644
+--- a/src/video_core/buffer_cache/usage_tracker.h
++++ b/src/video_core/buffer_cache/usage_tracker.h
+@@ -65,21 +65,24 @@ public:
+     }
+ 
+ private:
++    /// Bits of all the blocks touched by a range, limited to the page where it starts
++    [[nodiscard]] static u64 PageMask(u64 offset, u64 size) noexcept {
++        if (size == 0) {
++            return 0;
++        }
++        const u64 begin = offset % BUFFER_PAGE_BYTES;
++        const u64 length = size < BUFFER_PAGE_BYTES - begin ? size : BUFFER_PAGE_BYTES - begin;
++        const u64 first_bit = begin >> BUFFER_BYTES_PER_BITSHIFT;
++        const u64 last_bit = (begin + length - 1) >> BUFFER_BYTES_PER_BITSHIFT;
++        return (~u64{0} >> (63 - (last_bit - first_bit))) << first_bit;
++    }
++
+     void TrackPage(u64 page, u64 offset, u64 size) noexcept {
+-        const size_t offset_in_page = offset % BUFFER_PAGE_BYTES;
+-        const size_t first_bit = offset_in_page >> BUFFER_BYTES_PER_BITSHIFT;
+-        const size_t num_bits = std::min<size_t>(size, BUFFER_PAGE_BYTES) >> BUFFER_BYTES_PER_BITSHIFT;
+-        const size_t mask = ~u64{0} >> (64 - num_bits);
+-        pages[page] |= (~u64{0} & mask) << first_bit;
++        pages[page] |= PageMask(offset, size);
+     }
+ 
+     bool IsPageUsed(u64 page, u64 offset, u64 size) const noexcept {
+-        const size_t offset_in_page = offset % BUFFER_PAGE_BYTES;
+-        const size_t first_bit = offset_in_page >> BUFFER_BYTES_PER_BITSHIFT;
+-        const size_t num_bits = std::min<size_t>(size, BUFFER_PAGE_BYTES) >> BUFFER_BYTES_PER_BITSHIFT;
+-        const size_t mask = ~u64{0} >> (64 - num_bits);
+-        const size_t mask2 = (~u64{0} & mask) << first_bit;
+-        return (pages[page] & mask2) != 0;
++        return (pages[page] & PageMask(offset, size)) != 0;
+     }
+ 
+ private:
 diff --git a/src/video_core/renderer_vulkan/blit_image.cpp b/src/video_core/renderer_vulkan/blit_image.cpp
 index da88925..17ae37c 100644
 --- a/src/video_core/renderer_vulkan/blit_image.cpp
@@ -530,7 +570,7 @@ index 8f751e7..2a7e1cc 100644
          // Text log + .spv dump. Text log is gated by gpu_log_level != Off; .spv dump
          // is independent and gated only by gpu_log_shader_dumps.
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 0d4135f..17258d9 100644
+index 0d4135f..4aad125 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -6,8 +6,11 @@
@@ -553,7 +593,7 @@ index 0d4135f..17258d9 100644
  #include "video_core/texture_cache/texture_cache_base.h"
  #include "video_core/vulkan_common/vulkan_device.h"
  #include "video_core/vulkan_common/vulkan_wrapper.h"
-@@ -177,6 +181,188 @@ DrawParams MakeDrawParams(const Tegra::Engines::Maxwell3D::DrawManager::State& d
+@@ -177,6 +181,212 @@ DrawParams MakeDrawParams(const Tegra::Engines::Maxwell3D::DrawManager::State& d
      return params;
  }
  
@@ -739,16 +779,40 @@ index 0d4135f..17258d9 100644
 +    recorder.Flush();
 +}
 +
++/// Temporary: separates a draw with a geometry shader from the work next to it
++void SeparateGeometryDraw(Scheduler& scheduler, bool is_before) {
++    using VideoCommon::ScaleTest;
++    using VideoCommon::UseScaleTest;
++    if (UseScaleTest(ScaleTest::WaitGeometry) ||
++        (is_before && UseScaleTest(ScaleTest::WaitBeforeGeometry))) {
++        scheduler.Finish();
++    } else if (UseScaleTest(ScaleTest::SubmitGeometry)) {
++        scheduler.Flush();
++    } else if (UseScaleTest(ScaleTest::BarrierGeometry)) {
++        static constexpr VkMemoryBarrier FULL_BARRIER{
++            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++            .pNext = nullptr,
++            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
++            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++        };
++        scheduler.RequestOutsideRenderPassOperationContext();
++        scheduler.Record([](vk::CommandBuffer cmdbuf) {
++            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, FULL_BARRIER);
++        });
++    }
++}
++
  bool SupportsPrimitiveRestart(VkPrimitiveTopology topology) {
      switch (topology) {
      case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
-@@ -249,6 +435,28 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+@@ -249,6 +459,32 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
          return;
      }
      std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
 +    texture_cache.SaveTracePictures();
 +    bool save_host_buffers = false;
-+    bool wait_for_gpu = false;
++    bool separate_draw = false;
 +    {
 +        using VideoCommon::ScaleTest;
 +        const auto& draw_regs = maxwell3d->regs;
@@ -762,7 +826,11 @@ index 0d4135f..17258d9 100644
 +                SaveGeometryInputs(*maxwell3d, *gpu_memory, buffer_cache, is_indexed) &&
 +                draw_regs.transform_feedback_enabled == 0;
 +        }
-+        wait_for_gpu = has_geometry && VideoCommon::UseScaleTest(ScaleTest::WaitGeometry);
++        separate_draw =
++            has_geometry && (VideoCommon::UseScaleTest(ScaleTest::WaitGeometry) ||
++                             VideoCommon::UseScaleTest(ScaleTest::BarrierGeometry) ||
++                             VideoCommon::UseScaleTest(ScaleTest::SubmitGeometry) ||
++                             VideoCommon::UseScaleTest(ScaleTest::WaitBeforeGeometry));
 +        if ((has_geometry && VideoCommon::UseScaleTest(ScaleTest::SkipGeometry)) ||
 +            (has_tessellation && VideoCommon::UseScaleTest(ScaleTest::SkipTessellation))) {
 +            return;
@@ -771,19 +839,19 @@ index 0d4135f..17258d9 100644
      // update engine as channel may be different.
      pipeline->SetEngine(maxwell3d, gpu_memory);
      attribute_handle_pipeline = nullptr;
-@@ -260,8 +468,21 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+@@ -260,8 +496,21 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
              pipeline->SetAttributeHandle(attribute_handle_runs.front().handle);
          }
      }
 -    if (!pipeline->Configure(is_indexed))
 +    BoundBuffers& bound_buffers = buffer_cache_runtime.bound_buffers;
 +    bound_buffers.uniforms.clear();
-+    if (wait_for_gpu) {
-+        // Upload everything the draw needs and let the GPU finish it before the real setup
++    if (separate_draw) {
++        // Upload everything the draw needs before the real setup
 +        if (!pipeline->Configure(is_indexed)) {
 +            return;
 +        }
-+        scheduler.Finish();
++        SeparateGeometryDraw(scheduler, true);
 +    }
 +    bound_buffers.save_uniforms = save_host_buffers;
 +    const bool is_configured = pipeline->Configure(is_indexed);
@@ -794,7 +862,7 @@ index 0d4135f..17258d9 100644
  
      UpdateDynamicStates();
  
-@@ -269,6 +490,13 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+@@ -269,6 +518,13 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
      HandleTransformFeedback();
      query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, maxwell3d->regs.zpass_pixel_count_enable);
      draw_func();
@@ -802,13 +870,13 @@ index 0d4135f..17258d9 100644
 +        SaveGeometryHostBuffers(scheduler, staging_pool, maxwell3d->regs, bound_buffers,
 +                                is_indexed);
 +    }
-+    if (wait_for_gpu) {
-+        scheduler.Finish();
++    if (separate_draw) {
++        SeparateGeometryDraw(scheduler, false);
 +    }
  }
  
  void RasterizerVulkan::CollectAttributeHandleRuns(bool is_indexed) {
-@@ -458,6 +686,7 @@ void RasterizerVulkan::DrawTexture() {
+@@ -458,6 +714,7 @@ void RasterizerVulkan::DrawTexture() {
      FlushWork();
  
      std::scoped_lock l{texture_cache.mutex};
@@ -816,7 +884,7 @@ index 0d4135f..17258d9 100644
      texture_cache.SynchronizeDescriptors(false);
      texture_cache.UpdateRenderTargets(false);
  
-@@ -470,6 +699,8 @@ void RasterizerVulkan::DrawTexture() {
+@@ -470,6 +727,8 @@ void RasterizerVulkan::DrawTexture() {
      const auto& texture = texture_cache.GetImageView(draw_texture_state.src_texture);
      const auto* framebuffer = texture_cache.GetFramebuffer();
  
@@ -825,7 +893,7 @@ index 0d4135f..17258d9 100644
      const bool src_rescaling = texture_cache.IsRescaling() && texture.IsRescaled();
      const bool dst_rescaling = texture_cache.IsRescaling() && framebuffer->IsRescaled();
  
-@@ -538,7 +769,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -538,7 +797,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
      }
  
      std::scoped_lock lock{texture_cache.mutex};
@@ -837,7 +905,7 @@ index 0d4135f..17258d9 100644
      const Framebuffer* const framebuffer = texture_cache.GetFramebuffer();
      const VkExtent2D render_area = framebuffer->RenderArea();
  
-@@ -682,6 +917,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -682,6 +945,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          return;
      }
  
@@ -851,7 +919,7 @@ index 0d4135f..17258d9 100644
      if (use_stencil && framebuffer->HasAspectStencilBit() && regs.stencil_front_mask != 0xFF &&
          regs.stencil_front_mask != 0) {
          Region2D dst_region = {
-@@ -691,6 +933,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -691,6 +961,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          blit_image.ClearDepthStencil(framebuffer, use_depth, regs.clear_depth,
                                       u8(regs.stencil_front_mask), regs.clear_stencil,
                                       regs.stencil_front_func_mask, dst_region);
@@ -868,7 +936,7 @@ index 0d4135f..17258d9 100644
      } else if (can_defer_clear) {
          VkClearValue ds_value{};
          ds_value.depthStencil.depth = regs.clear_depth;
-@@ -1328,6 +1580,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
+@@ -1328,6 +1608,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
          float y = static_cast<float>(regs.surface_clip.y);
          float width = (std::max)(1.0f, static_cast<float>(regs.surface_clip.width));
          float height = (std::max)(1.0f, static_cast<float>(regs.surface_clip.height));
@@ -888,7 +956,7 @@ index 0d4135f..17258d9 100644
          if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
              y += height;
              height = -height;
-@@ -1380,6 +1645,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
+@@ -1380,6 +1673,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
          if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
              y = regs.surface_clip.height - (y + height);
          }
@@ -1295,10 +1363,10 @@ index 405d135..4ce1fdd 100644
      Scheduler* scheduler{};
 diff --git a/src/video_core/texture_cache/scale_test.h b/src/video_core/texture_cache/scale_test.h
 new file mode 100644
-index 0000000..d96a208
+index 0000000..56399a5
 --- /dev/null
 +++ b/src/video_core/texture_cache/scale_test.h
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,240 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -1335,6 +1403,9 @@ index 0000000..d96a208
 +    PlainEmit = 1u << 13,        ///< Emit vertices without streams, read by emit_spirv.h
 +    SaveGeometry = 1u << 14,     ///< Record the inputs of draws that use those shaders
 +    WaitGeometry = 1u << 15,     ///< Wait for the GPU before and after draws with a geometry shader
++    BarrierGeometry = 1u << 16,  ///< Only separate those draws with a barrier
++    SubmitGeometry = 1u << 17,   ///< Only submit those draws on their own, without waiting
++    WaitBeforeGeometry = 1u << 18, ///< Only wait for the GPU before those draws
 +};
 +constexpr u32 DEFAULT_SCALE_TESTS =
 +    1u | 4u | 8u | 16u | 32u | 64u | 128u | 256u | 1024u;

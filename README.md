@@ -44,16 +44,17 @@ is enough, so `Start Eden.bat` no longer turns on the earlier experimental scali
 
 **Problem:** the heads of some ghosts turn into huge colored triangles.
 
-**Suspect, not proven:** a geometry shader that makes thin strips from the edges of an animated model,
-probably hair. All launchers include the fixes above.
+**Known so far:** a geometry shader makes thin fur strips from the edges of an animated model. The buffers
+and shaders given to the graphics chip are correct, and waiting around those draws (Test I) removes the
+problem, so it depends on timing. All launchers include the fixes above.
 
 | Launcher | What it changes |
 | --- | --- |
 | `Start Eden.bat` | nothing, for normal play |
-| `Test F - hide hair strips.bat` | hides everything drawn with a geometry shader |
-| `Test G - simple geometry.bat` | uses simpler geometry shader instructions, a possible fix |
-| `Test H - hide tessellation.bat` | hides everything drawn with tessellation |
 | `Test I - wait around hair.bat` | waits for the graphics chip before and after each geometry shader draw, slow |
+| `Test J - barrier around hair.bat` | only adds a barrier around those draws, the lightest |
+| `Test K - submit hair alone.bat` | sends those draws to the graphics chip on their own, without waiting |
+| `Test L - wait before hair.bat` | only waits before those draws |
 | `Record geometry.bat` | records what the game gives to those draws and what the graphics chip receives |
 
 Close Eden completely before you start another launcher.
