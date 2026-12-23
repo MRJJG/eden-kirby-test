@@ -40,7 +40,7 @@ new image had no valid contents yet. The game's dynamic resolution makes new dep
 **Fix (confirmed in the game):** new scaled images are set up before they are drawn to. This fix alone
 is enough, so `Start Eden.bat` no longer turns on the earlier experimental scaling fixes.
 
-## Stretched ghost heads in Luigi's Mansion 3 (fix being tested)
+## Stretched ghost heads in Luigi's Mansion 3 (mostly fixed, rare spikes left)
 
 **Problem:** the heads of some ghosts turn into huge colored triangles.
 
@@ -48,9 +48,11 @@ is enough, so `Start Eden.bat` no longer turns on the earlier experimental scali
 Windows driver, those strips can use vertices left over from an earlier draw with a geometry shader. A
 small test program without Eden shows the same spikes. Barriers do not prevent it.
 
-**Fix (works in the test program, not confirmed in the game yet):** with that driver, such a draw is first
-done once with an empty drawing area, which shows nothing. Anything left over then belongs to the same draw.
-Draws that also write to memory are not changed.
+**Fix:** with that driver, such a draw is first done with an empty drawing area, which shows nothing.
+Anything left over then belongs to the same draw. Doing this once removed the constant spikes in the game,
+but rare ones were left. In the test program, once is not enough for smaller draws, so it is now repeated
+until at least 8192 hidden vertices are drawn. This second part is not yet confirmed in the game.
+Draws with fewer than 64 vertices, and draws that also write to memory, are not changed.
 
 **Also fixed:** when Eden's upload buffer wrapped around while its start was still in use, a later upload
 could overwrite data the graphics chip was still reading. It is not known if this caused a visible error.
