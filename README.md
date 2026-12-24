@@ -40,7 +40,7 @@ new image had no valid contents yet. The game's dynamic resolution makes new dep
 **Fix (confirmed in the game):** new scaled images are set up before they are drawn to. This fix alone
 is enough, so `Start Eden.bat` no longer turns on the earlier experimental scaling fixes.
 
-## Stretched ghost heads in Luigi's Mansion 3 (small spikes left, new fix being tested)
+## Stretched ghost heads in Luigi's Mansion 3 (new fix being tested)
 
 **Problem:** the heads of some ghosts turn into huge colored triangles.
 
@@ -51,11 +51,9 @@ small test program without Eden shows the same spikes. Barriers do not prevent i
 **Fix:** with that driver, such a draw is first done with an empty drawing area, which shows nothing,
 until at least 8192 hidden vertices are drawn. Anything left over then belongs to the same draw. This
 removed the constant spikes and the large shapes in the game, but small spikes were left near the ghost's
-hand and fur. The test program shows the same with the game's smaller fur pieces: hidden draws are not
-enough when other such draws come before them in the same command buffer. Each of these draws now also
-starts its own submission, without waiting for the graphics chip. In the test program neither part is
-enough alone, and both together left no spikes. In the game
-some small spikes are still left, so there is a second cause, which `Record spikes.bat` looks for.
+hand and fur. `Record spikes.bat` showed that the graphics chip had the right data for those draws while
+spikes were visible. Waiting for the graphics chip before each of these draws removed the spikes in an
+earlier test, so Eden now does that. This costs some speed, and the test launchers try cheaper waits.
 Draws with fewer than 64 vertices, and draws that also write to memory, are not changed.
 
 **Also fixed:** when Eden's upload buffer wrapped around while its start was still in use, a later upload
@@ -64,15 +62,13 @@ could overwrite data the graphics chip was still reading. It is not known if thi
 | Launcher | What it changes |
 | --- | --- |
 | `Start Eden.bat` | nothing, for normal play |
-| `Test P - hair alone.bat` | also gives each of those draws its own submission on an idle graphics chip |
-| `Test L - wait before hair.bat` | also stops Eden before each of those draws, slow |
+| `Test Q - background wait.bat` | waits in the thread that submits work, so the rest of Eden can go on |
+| `Test R - short wait.bat` | only waits until the previous draw of this kind is done |
 | `Record spikes.bat` | checks whether each of those draws had the right data, and writes `geometry_check.txt` |
-| `Record geometry.bat` | records what the game gives to those draws and what the graphics chip receives |
 
 `Record spikes.bat` also writes to `%APPDATA%\eden\log`. It does not fix anything.
 
 Close Eden completely before you start another launcher.
 
-`Record geometry.bat` writes `geometry_17408.bin` and `geometry_shaders_17408.bin` to
-`%APPDATA%\eden\log`, usually 100 MB at most. They contain game data, so do not share them publicly.
-They can be deleted afterwards.
+It can also write a `geometry_*.bin` file, which contains game data, so do not share it publicly.
+The files can be deleted afterwards.
