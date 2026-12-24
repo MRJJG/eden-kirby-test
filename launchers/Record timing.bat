@@ -1,4 +1,4 @@
 @echo off
 cd /d "%~dp0"
-set "EDEN_SCALE_TEST=16778240"
+set "EDEN_SCALE_TEST=33555456"
 start "" eden.exe

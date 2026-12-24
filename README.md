@@ -68,20 +68,21 @@ processor thread all the time, because it waits with that instruction and Window
 for anything else.
 
 **Change:** the timer now sleeps between its events, as Eden already does on processors without the
-instruction. Events can be up to about a millisecond late. It is not known yet how much speed this gives.
+instruction. Events can be up to about a millisecond late. In one run the timer thread went from about 95%
+to about 3% of a processor thread, and the game felt a bit faster. The speed was not measured exactly.
 
 **Also:** Eden's threads now have names in this kind of build, so tools can show which one is busy.
 
 | Launcher | What it changes |
 | --- | --- |
 | `Start Eden.bat` | nothing, for normal play |
-| `Test S - old timer.bat` | uses the old timer wait, to compare the speed |
+| `Record timing.bat` | like `Start Eden.bat`, and writes where the time of each frame goes to `frame_times.txt` |
 | `Test L - wait for all.bat` | waits before every draw with a geometry shader, also the tiny ones |
 | `Record spikes.bat` | checks whether each of those draws had the right data, and writes `geometry_check.txt` |
 
-`Record spikes.bat` also writes to `%APPDATA%\eden\log`. It does not fix anything.
+Both recording launchers write to `%APPDATA%\eden\log`. They do not fix anything.
 
 Close Eden completely before you start another launcher.
 
-It can also write a `geometry_*.bin` file, which contains game data, so do not share it publicly.
+`Record spikes.bat` can also write a `geometry_*.bin` file, which contains game data, so do not share it publicly.
 The files can be deleted afterwards.

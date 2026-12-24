@@ -210,10 +210,17 @@ index 3db8bbb..d011ba9 100644
      bool has_broken_spirv_position_input{};
      /// Offset image operands with an unsigned type do not work
 diff --git a/src/video_core/CMakeLists.txt b/src/video_core/CMakeLists.txt
-index 867b487..112e7c2 100644
+index 867b487..4557f55 100644
 --- a/src/video_core/CMakeLists.txt
 +++ b/src/video_core/CMakeLists.txt
-@@ -251,6 +251,7 @@ add_library(video_core STATIC
+@@ -245,12 +245,14 @@ add_library(video_core STATIC
+     texture_cache/image_base.h
+     texture_cache/image_info.cpp
+     texture_cache/image_info.h
++    texture_cache/frame_timer.h
+     texture_cache/image_view_base.cpp
+     texture_cache/image_view_base.h
+     texture_cache/image_view_info.cpp
      texture_cache/image_view_info.h
      texture_cache/render_targets.h
      texture_cache/samples_helper.h
@@ -261,6 +268,37 @@ index cb31a57..fa770bf 100644
      }
  
  private:
+diff --git a/src/video_core/gpu_thread.cpp b/src/video_core/gpu_thread.cpp
+index e748b30..512bedd 100644
+--- a/src/video_core/gpu_thread.cpp
++++ b/src/video_core/gpu_thread.cpp
+@@ -14,6 +14,7 @@
+ #include "video_core/host.h"
+ #include "video_core/host1x/host1x.h"
+ #include "video_core/renderer_base.h"
++#include "video_core/texture_cache/frame_timer.h"
+ 
+ import common.thread;
+ import common.settings;
+@@ -31,13 +32,17 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
+     rasterizer = renderer.ReadRasterizer();
+     thread = std::jthread([&](std::stop_token stop_token) {
+         Common::SetCurrentThreadName("GPU");
++        VideoCommon::FrameTimer::SetGpuThread();
+         Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
+         system.RegisterHostThread();
+ 
+         auto current_context = context.Acquire();
+         CommandDataContainer next;
+         while (!stop_token.stop_requested()) {
+-            state.queue.PopWait(next, stop_token);
++            {
++                VideoCommon::FrameTimerScope timer{"nothing to do, waiting for the game"};
++                state.queue.PopWait(next, stop_token);
++            }
+             if (stop_token.stop_requested()) {
+                 break;
+             }
 diff --git a/src/video_core/renderer_vulkan/blit_image.cpp b/src/video_core/renderer_vulkan/blit_image.cpp
 index da88925..17ae37c 100644
 --- a/src/video_core/renderer_vulkan/blit_image.cpp
@@ -411,10 +449,41 @@ index d058560..a655c8a 100644
      std::vector<MSAACopyPipelineKey> msaa_copy_keys;
      std::vector<vk::Pipeline> msaa_copy_pipelines;
      std::vector<MSAACopyPipelineKey> msaa_copy_depth_keys;
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+index 9426b04..9168fd4 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -258,6 +258,9 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
+ 
+     gpu.RendererFrameEndNotify();
+     rasterizer.TickFrame();
++    if (VideoCommon::FrameTimer::IsActive()) {
++        VideoCommon::FrameTimer::Instance().EndFrame();
++    }
+ }
+ 
+ void RendererVulkan::Report() const {
 diff --git a/src/video_core/renderer_vulkan/vk_buffer_cache.cpp b/src/video_core/renderer_vulkan/vk_buffer_cache.cpp
-index 784e26e..8edc7b7 100644
+index 784e26e..df682c9 100644
 --- a/src/video_core/renderer_vulkan/vk_buffer_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_buffer_cache.cpp
+@@ -428,12 +428,12 @@ bool BufferCacheRuntime::IsFree(u64 tick) {
+     return scheduler.IsFree(tick);
+ }
+ 
+-void BufferCacheRuntime::Wait(u64 tick) {
+-    scheduler.Wait(tick);
++void BufferCacheRuntime::Wait(u64 tick, std::source_location location) {
++    scheduler.Wait(tick, 0.0, location);
+ }
+ 
+-void BufferCacheRuntime::Finish() {
+-    scheduler.Finish();
++void BufferCacheRuntime::Finish(std::source_location location) {
++    scheduler.Finish({}, {}, location);
+ }
+ 
+ bool BufferCacheRuntime::CanReorderUpload(const Buffer& buffer,
 @@ -604,6 +604,7 @@ void BufferCacheRuntime::BindIndexBuffer(PrimitiveTopology topology, IndexFormat
          ReserveNullBuffer();
          vk_buffer = *null_buffer;
@@ -442,20 +511,21 @@ index 784e26e..8edc7b7 100644
      const u32 device_max = device.GetMaxVertexInputBindings();
      const u32 min_binding = (std::min)(bindings.min_index, device_max);
 diff --git a/src/video_core/renderer_vulkan/vk_buffer_cache.h b/src/video_core/renderer_vulkan/vk_buffer_cache.h
-index 37e700c..7f1e058 100644
+index 37e700c..0e8814d 100644
 --- a/src/video_core/renderer_vulkan/vk_buffer_cache.h
 +++ b/src/video_core/renderer_vulkan/vk_buffer_cache.h
-@@ -6,7 +6,9 @@
+@@ -6,7 +6,10 @@
  
  #pragma once
  
 +#include <array>
++#include <source_location>
  #include <limits>
 +#include <vector>
  
  #include <boost/container/small_vector.hpp>
  
-@@ -97,6 +99,20 @@ private:
+@@ -97,6 +100,20 @@ private:
  class QuadArrayIndexBuffer;
  class QuadStripIndexBuffer;
  
@@ -476,7 +546,7 @@ index 37e700c..7f1e058 100644
  class BufferCacheRuntime {
      friend Buffer;
  
-@@ -104,6 +120,8 @@ class BufferCacheRuntime {
+@@ -104,6 +121,8 @@ class BufferCacheRuntime {
      using IndexFormat = Tegra::Engines::Maxwell3D::Regs::IndexFormat;
  
  public:
@@ -485,7 +555,19 @@ index 37e700c..7f1e058 100644
      explicit BufferCacheRuntime(const Device& device_, MemoryAllocator& memory_manager_,
                                  Scheduler& scheduler_, StagingBufferPool& staging_pool_,
                                  GuestDescriptorQueue& guest_descriptor_queue,
-@@ -167,6 +185,9 @@ public:
+@@ -116,9 +135,9 @@ public:
+ 
+     bool IsFree(u64 tick);
+ 
+-    void Wait(u64 tick);
++    void Wait(u64 tick, std::source_location location = std::source_location::current());
+ 
+-    void Finish();
++    void Finish(std::source_location location = std::source_location::current());
+ 
+     u64 GetDeviceLocalMemory() const;
+ 
+@@ -167,6 +186,9 @@ public:
          const StagingBufferRef ref = staging_pool.Request(size, MemoryUsage::Upload);
          guest_descriptor_queue.AddBuffer(ref.buffer, ref.device_address,
                                           static_cast<u32>(ref.offset), size);
@@ -495,7 +577,7 @@ index 37e700c..7f1e058 100644
          return ref.mapped_span;
      }
  
-@@ -211,6 +232,9 @@ public:
+@@ -211,6 +233,9 @@ public:
      }
  
      void BindUniformBuffer(const Buffer& buffer, u32 offset, u32 size) {
@@ -657,8 +739,20 @@ index 8f751e7..2a7e1cc 100644
  
          // Text log + .spv dump. Text log is gated by gpu_log_level != Off; .spv dump
          // is independent and gated only by gpu_log_shader_dumps.
+diff --git a/src/video_core/renderer_vulkan/vk_present_manager.cpp b/src/video_core/renderer_vulkan/vk_present_manager.cpp
+index 37a41fe..2e3e1e6 100644
+--- a/src/video_core/renderer_vulkan/vk_present_manager.cpp
++++ b/src/video_core/renderer_vulkan/vk_present_manager.cpp
+@@ -174,6 +174,7 @@ PresentManager::~PresentManager() = default;
+ Frame* PresentManager::GetRenderFrame() {
+ 
+     // Wait for free presentation frames
++    VideoCommon::FrameTimerScope timer{"free presentation frame"};
+     std::unique_lock lock{free_mutex};
+     free_cv.wait(lock, [this] { return !free_queue.empty(); });
+ 
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 0d4135f..b59c365 100644
+index 0d4135f..a2c888c 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -6,8 +6,18 @@
@@ -1248,7 +1342,7 @@ index 0d4135f..b59c365 100644
  bool SupportsPrimitiveRestart(VkPrimitiveTopology topology) {
      switch (topology) {
      case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
-@@ -235,8 +799,29 @@ RasterizerVulkan::~RasterizerVulkan() {
+@@ -235,12 +799,34 @@ RasterizerVulkan::~RasterizerVulkan() {
      scheduler.Finish();
  }
  
@@ -1279,10 +1373,18 @@ index 0d4135f..b59c365 100644
  
      SCOPE_EXIT {
          gpu.TickWork();
-@@ -249,6 +834,43 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+     };
++    VideoCommon::FrameTimerScope draw_timer{"draws", false};
+     FlushWork();
+     gpu_memory->FlushCaching();
+ 
+@@ -248,7 +834,46 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+     if (!pipeline) {
          return;
      }
++    VideoCommon::FrameTimerScope lock_timer{"cache locks held by other threads"};
      std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
++    lock_timer.Stop();
 +    texture_cache.SaveTracePictures();
 +    bool save_host_buffers = false;
 +    bool separate_draw = false;
@@ -1323,7 +1425,7 @@ index 0d4135f..b59c365 100644
      // update engine as channel may be different.
      pipeline->SetEngine(maxwell3d, gpu_memory);
      attribute_handle_pipeline = nullptr;
-@@ -260,15 +882,82 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+@@ -260,15 +885,82 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
              pipeline->SetAttributeHandle(attribute_handle_runs.front().handle);
          }
      }
@@ -1407,7 +1509,7 @@ index 0d4135f..b59c365 100644
  }
  
  void RasterizerVulkan::CollectAttributeHandleRuns(bool is_indexed) {
-@@ -336,7 +1025,10 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
+@@ -336,7 +1028,10 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
      SCOPE_EXIT {
          split_attribute_handles = false;
      };
@@ -1419,7 +1521,7 @@ index 0d4135f..b59c365 100644
          const auto& draw_state = maxwell3d->draw_manager.draw_state;
          const u32 num_instances{instance_count};
          const DrawParams draw_params{MakeDrawParams(draw_state, num_instances, is_indexed)};
-@@ -395,7 +1087,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
+@@ -395,7 +1090,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
  void RasterizerVulkan::DrawIndirect() {
      const auto& params = maxwell3d->draw_manager.indirect_state;
      buffer_cache.SetDrawIndirect(&params);
@@ -1428,7 +1530,7 @@ index 0d4135f..b59c365 100644
          const auto indirect_buffer = buffer_cache.GetDrawIndirectBuffer();
          const auto& buffer = indirect_buffer.first;
          const auto& offset = indirect_buffer.second;
-@@ -458,6 +1150,7 @@ void RasterizerVulkan::DrawTexture() {
+@@ -458,6 +1153,7 @@ void RasterizerVulkan::DrawTexture() {
      FlushWork();
  
      std::scoped_lock l{texture_cache.mutex};
@@ -1436,7 +1538,7 @@ index 0d4135f..b59c365 100644
      texture_cache.SynchronizeDescriptors(false);
      texture_cache.UpdateRenderTargets(false);
  
-@@ -470,6 +1163,8 @@ void RasterizerVulkan::DrawTexture() {
+@@ -470,6 +1166,8 @@ void RasterizerVulkan::DrawTexture() {
      const auto& texture = texture_cache.GetImageView(draw_texture_state.src_texture);
      const auto* framebuffer = texture_cache.GetFramebuffer();
  
@@ -1445,7 +1547,7 @@ index 0d4135f..b59c365 100644
      const bool src_rescaling = texture_cache.IsRescaling() && texture.IsRescaled();
      const bool dst_rescaling = texture_cache.IsRescaling() && framebuffer->IsRescaled();
  
-@@ -538,7 +1233,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -538,7 +1236,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
      }
  
      std::scoped_lock lock{texture_cache.mutex};
@@ -1457,7 +1559,7 @@ index 0d4135f..b59c365 100644
      const Framebuffer* const framebuffer = texture_cache.GetFramebuffer();
      const VkExtent2D render_area = framebuffer->RenderArea();
  
-@@ -682,6 +1381,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -682,6 +1384,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          return;
      }
  
@@ -1471,7 +1573,7 @@ index 0d4135f..b59c365 100644
      if (use_stencil && framebuffer->HasAspectStencilBit() && regs.stencil_front_mask != 0xFF &&
          regs.stencil_front_mask != 0) {
          Region2D dst_region = {
-@@ -691,6 +1397,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -691,6 +1400,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          blit_image.ClearDepthStencil(framebuffer, use_depth, regs.clear_depth,
                                       u8(regs.stencil_front_mask), regs.clear_stencil,
                                       regs.stencil_front_func_mask, dst_region);
@@ -1488,7 +1590,7 @@ index 0d4135f..b59c365 100644
      } else if (can_defer_clear) {
          VkClearValue ds_value{};
          ds_value.depthStencil.depth = regs.clear_depth;
-@@ -1328,6 +2044,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
+@@ -1328,6 +2047,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
          float y = static_cast<float>(regs.surface_clip.y);
          float width = (std::max)(1.0f, static_cast<float>(regs.surface_clip.width));
          float height = (std::max)(1.0f, static_cast<float>(regs.surface_clip.height));
@@ -1508,7 +1610,7 @@ index 0d4135f..b59c365 100644
          if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
              y += height;
              height = -height;
-@@ -1380,6 +2109,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
+@@ -1380,6 +2112,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
          if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
              y = regs.surface_clip.height - (y + height);
          }
@@ -1545,7 +1647,7 @@ index 8ff202a..3ddc352 100644
      /// A stretch of a draw whose vertices all carry the same texture handle.
      struct AttributeHandleRun {
 diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
-index 324c4f8..68e4d86 100644
+index 324c4f8..653528b 100644
 --- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
 +++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
 @@ -21,6 +21,7 @@
@@ -1556,7 +1658,29 @@ index 324c4f8..68e4d86 100644
  #include "video_core/vulkan_common/vulkan_device.h"
  #include "video_core/vulkan_common/vulkan_wrapper.h"
  
-@@ -345,8 +346,14 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
+@@ -63,16 +64,18 @@ u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
+     return signal_value;
+ }
+ 
+-void Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
++void Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
++                       std::source_location location) {
+     // When finishing, we need to wait for the submission to have executed on the device.
+     const u64 presubmit_tick = CurrentTick();
+     SubmitExecution(signal_semaphore, wait_semaphore);
+-    Wait(presubmit_tick);
++    Wait(presubmit_tick, 0.0, location);
+     AllocateNewContext();
+ }
+ 
+-void Scheduler::WaitWorker() {
++void Scheduler::WaitWorker(std::source_location location) {
+     DispatchWork();
++    VideoCommon::FrameTimerScope timer{location};
+ 
+     // Ensure the queue is drained.
+     {
+@@ -345,8 +348,14 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
      EndPendingOperations();
      InvalidateState();
  
@@ -1572,7 +1696,7 @@ index 324c4f8..68e4d86 100644
                              this](vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf) {
          static constexpr VkMemoryBarrier WRITE_BARRIER{
              .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-@@ -361,6 +368,9 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
+@@ -361,6 +370,9 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
          if (on_submit) {
              on_submit();
          }
@@ -1583,10 +1707,54 @@ index 324c4f8..68e4d86 100644
          std::scoped_lock lock{submit_mutex};
          switch (const VkResult result = master_semaphore->SubmitQueue(
 diff --git a/src/video_core/renderer_vulkan/vk_scheduler.h b/src/video_core/renderer_vulkan/vk_scheduler.h
-index fdcbcb3..3173f3c 100644
+index fdcbcb3..7e49bc6 100644
 --- a/src/video_core/renderer_vulkan/vk_scheduler.h
 +++ b/src/video_core/renderer_vulkan/vk_scheduler.h
-@@ -169,6 +169,11 @@ public:
+@@ -10,11 +10,13 @@
+ #include <cstddef>
+ #include <functional>
+ #include <memory>
++#include <source_location>
+ #include <thread>
+ #include <utility>
+ #include <queue>
+ 
+ #include "video_core/renderer_vulkan/vk_master_semaphore.h"
++#include "video_core/texture_cache/frame_timer.h"
+ #include "video_core/vulkan_common/vulkan_wrapper.h"
+ 
+ import common.alignment;
+@@ -47,11 +49,12 @@ public:
+     u64 Flush(VkSemaphore signal_semaphore = {}, VkSemaphore wait_semaphore = {});
+ 
+     /// Sends the current execution context to the GPU and waits for it to complete.
+-    void Finish(VkSemaphore signal_semaphore = {}, VkSemaphore wait_semaphore = {});
++    void Finish(VkSemaphore signal_semaphore = {}, VkSemaphore wait_semaphore = {},
++                std::source_location location = std::source_location::current());
+ 
+     /// Waits for the worker thread to finish executing everything. After this function returns it's
+     /// safe to touch worker resources.
+-    void WaitWorker();
++    void WaitWorker(std::source_location location = std::source_location::current());
+ 
+     /// Sends currently recorded work to the worker thread.
+     void DispatchWork();
+@@ -130,11 +133,13 @@ public:
+     }
+ 
+     /// Waits for the given GPU tick, optionally pacing frames.
+-    void Wait(u64 tick, double target_fps = 0.0) {
++    void Wait(u64 tick, double target_fps = 0.0,
++              std::source_location location = std::source_location::current()) {
+         if (tick > 0) {
+             if (tick >= master_semaphore->CurrentTick()) {
+                 Flush();
+             }
++            VideoCommon::FrameTimerScope timer{location};
+             master_semaphore->Wait(tick);
+         }
+         if (Settings::values.use_speed_limit.GetValue() && target_fps > 0.0) {
+@@ -169,6 +174,11 @@ public:
          return *master_semaphore;
      }
  
@@ -1598,7 +1766,7 @@ index fdcbcb3..3173f3c 100644
      std::mutex submit_mutex;
  
  private:
-@@ -297,6 +302,7 @@ private:
+@@ -297,6 +307,7 @@ private:
  
      const Device& device;
      StateTracker& state_tracker;
@@ -1633,8 +1801,40 @@ index fa951eb..8fa8dd1 100644
      }
      const size_t offset = iterator;
      iterator = Common::AlignUp(iterator + size, MAX_ALIGNMENT);
+diff --git a/src/video_core/renderer_vulkan/vk_swapchain.cpp b/src/video_core/renderer_vulkan/vk_swapchain.cpp
+index effdb7a..9e39f8e 100644
+--- a/src/video_core/renderer_vulkan/vk_swapchain.cpp
++++ b/src/video_core/renderer_vulkan/vk_swapchain.cpp
+@@ -159,9 +159,11 @@ void Swapchain::Create(
+ }
+ 
+ bool Swapchain::AcquireNextImage() {
++    VideoCommon::FrameTimerScope acquire_timer{"get the next screen image"};
+     const VkResult result = device.GetLogical().AcquireNextImageKHR(
+         *swapchain, (std::numeric_limits<u64>::max)(), *present_semaphores[frame_index],
+         VK_NULL_HANDLE, &image_index);
++    acquire_timer.Stop();
+     switch (result) {
+     case VK_SUCCESS:
+         break;
+@@ -232,6 +234,7 @@ void Swapchain::Present(VkSemaphore render_semaphore) {
+         .pImageIndices = &image_index,
+         .pResults = nullptr,
+     };
++    VideoCommon::FrameTimerScope present_timer{"give the image to Windows"};
+     std::scoped_lock lock{scheduler.submit_mutex};
+     switch (const VkResult result = present_queue.Present(present_info)) {
+     case VK_SUCCESS:
+@@ -249,6 +252,7 @@ void Swapchain::Present(VkSemaphore render_semaphore) {
+         LOG_CRITICAL(Render_Vulkan, "Failed to present with error {}", string_VkResult(result));
+         break;
+     }
++    present_timer.Stop();
+     ++frame_index;
+     if (frame_index >= image_count) {
+         frame_index = 0;
 diff --git a/src/video_core/renderer_vulkan/vk_texture_cache.cpp b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
-index 759a68c..35392ce 100644
+index 759a68c..a5661ed 100644
 --- a/src/video_core/renderer_vulkan/vk_texture_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
 @@ -29,6 +29,7 @@
@@ -1681,6 +1881,17 @@ index 759a68c..35392ce 100644
              0, nullptr, nullptr, write_barrier);
  }
  
+@@ -991,8 +1000,8 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, Scheduler& sched
+     }
+ }
+ 
+-void TextureCacheRuntime::Finish() {
+-    scheduler.Finish();
++void TextureCacheRuntime::Finish(std::source_location location) {
++    scheduler.Finish({}, {}, location);
+ }
+ 
+ StagingBufferRef TextureCacheRuntime::UploadStagingBuffer(size_t size, bool deferred) {
 @@ -1200,11 +1209,31 @@ void TextureCacheRuntime::BarrierFeedbackLoop() {
      scheduler.RequestOutsideRenderPassOperationContext();
  }
@@ -1997,10 +2208,27 @@ index 759a68c..35392ce 100644
      return true;
  }
 diff --git a/src/video_core/renderer_vulkan/vk_texture_cache.h b/src/video_core/renderer_vulkan/vk_texture_cache.h
-index 405d135..4ce1fdd 100644
+index 405d135..fd3f1e2 100644
 --- a/src/video_core/renderer_vulkan/vk_texture_cache.h
 +++ b/src/video_core/renderer_vulkan/vk_texture_cache.h
-@@ -395,6 +395,9 @@ public:
+@@ -7,6 +7,7 @@
+ #pragma once
+ 
+ #include <span>
++#include <source_location>
+ 
+ #include "video_core/texture_cache/texture_cache_base.h"
+ 
+@@ -49,7 +50,7 @@ public:
+                                  DescriptorPool& descriptor_pool,
+                                  ComputePassDescriptorQueue& compute_pass_descriptor_queue);
+ 
+-    void Finish();
++    void Finish(std::source_location location = std::source_location::current());
+ 
+     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
+ 
+@@ -395,6 +396,9 @@ public:
  
      bool ScaleDown(bool ignore = false);
  
@@ -2010,7 +2238,7 @@ index 405d135..4ce1fdd 100644
      u64 allocation_tick;
  
      friend class BlockLinearUnswizzle3DPass;
-@@ -402,6 +405,12 @@ public:
+@@ -402,6 +406,12 @@ public:
  private:
      bool BlitScaleHelper(bool scale_up);
  
@@ -2023,12 +2251,216 @@ index 405d135..4ce1fdd 100644
      bool NeedsScaleHelper() const;
  
      Scheduler* scheduler{};
+diff --git a/src/video_core/texture_cache/frame_timer.h b/src/video_core/texture_cache/frame_timer.h
+new file mode 100644
+index 0000000..b90bae8
+--- /dev/null
++++ b/src/video_core/texture_cache/frame_timer.h
+@@ -0,0 +1,198 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <compare>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <map>
++#include <mutex>
++#include <source_location>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "video_core/texture_cache/scale_test.h"
++
++import common.types;
++
++namespace VideoCommon {
++
++/// Temporary: writes where the time of each frame goes to eden/log/frame_times.txt.
++/// Only active with ScaleTest::RecordTimes.
++class FrameTimer {
++public:
++    using Clock = std::chrono::steady_clock;
++
++    [[nodiscard]] static bool IsActive() {
++        static const bool active = UseScaleTest(ScaleTest::RecordTimes);
++        return active;
++    }
++
++    static FrameTimer& Instance() {
++        static FrameTimer timer;
++        return timer;
++    }
++
++    /// Marks the calling thread as the one that processes the commands of the game
++    static void SetGpuThread() {
++        IsGpuThread() = true;
++    }
++
++    /// Waits must not contain other waits, or their time is counted twice.
++    /// Work can contain waits and other work.
++    void Add(const char* name, u32 line, bool is_wait, Clock::duration time) {
++        const char* base = name;
++        for (const char* c = name; *c != '\0'; ++c) {
++            if (*c == '/' || *c == '\\') {
++                base = c + 1;
++            }
++        }
++        std::scoped_lock lock{mutex};
++        Entry& entry = entries[Key{!IsGpuThread(), !is_wait, base, line}];
++        ++entry.count;
++        entry.time += time;
++        entry.longest = std::max(entry.longest, time);
++    }
++
++    /// Called once per frame shown
++    void EndFrame() {
++        std::scoped_lock lock{mutex};
++        const auto now = Clock::now();
++        if (num_frames == 0 && start == Clock::time_point{}) {
++            start = last_frame = now;
++            entries.clear();
++            return;
++        }
++        longest_frame = std::max(longest_frame, now - last_frame);
++        last_frame = now;
++        ++num_frames;
++        if (now - start >= std::chrono::seconds{5}) {
++            Write(now);
++            entries.clear();
++            num_frames = 0;
++            longest_frame = {};
++            start = now;
++        }
++    }
++
++private:
++    struct Key {
++        bool other_thread;
++        bool is_work;
++        std::string name;
++        u32 line;
++        auto operator<=>(const Key&) const = default;
++    };
++    struct Entry {
++        u64 count = 0;
++        Clock::duration time{};
++        Clock::duration longest{};
++    };
++
++    static bool& IsGpuThread() {
++        static thread_local bool is_gpu_thread = false;
++        return is_gpu_thread;
++    }
++
++    static double Ms(Clock::duration time) {
++        return std::chrono::duration<double, std::milli>(time).count();
++    }
++
++    void Write(Clock::time_point now) {
++        static constexpr u32 MAX_BLOCKS = 360;
++        if (num_blocks++ >= MAX_BLOCKS) {
++            return;
++        }
++        if (!file.is_open()) {
++            const char* const app_data = std::getenv("APPDATA");
++            file.open((app_data ? std::string{app_data} + "/eden/log/" : std::string{}) +
++                          "frame_times.txt",
++                      std::ios::out | std::ios::trunc);
++            begin = start;
++        }
++        const double frames = static_cast<double>(num_frames);
++        const double total = Ms(now - start);
++        double waits = 0.0;
++        for (const auto& [key, entry] : entries) {
++            if (!key.other_thread && !key.is_work) {
++                waits += Ms(entry.time);
++            }
++        }
++        char text[256];
++        std::snprintf(text, sizeof(text),
++                      "== %.0f s: %.1f fps, frame %.2f ms, longest %.1f ms, "
++                      "GPU thread busy %.2f ms, waiting %.2f ms\n",
++                      Ms(now - begin) / 1000.0, frames * 1000.0 / total, total / frames,
++                      Ms(longest_frame), (total - waits) / frames, waits / frames);
++        file << text;
++        std::vector<std::pair<Key, Entry>> sorted(entries.begin(), entries.end());
++        std::ranges::sort(sorted, [](const auto& a, const auto& b) {
++            return a.second.time > b.second.time;
++        });
++        for (const auto& [key, entry] : sorted) {
++            std::snprintf(text, sizeof(text), "%s %s %8.3f ms/frame %8.2f times/frame longest %7.2f ms  ",
++                          key.other_thread ? "other" : "gpu  ", key.is_work ? "work" : "wait",
++                          Ms(entry.time) / frames, static_cast<double>(entry.count) / frames,
++                          Ms(entry.longest));
++            file << text << key.name;
++            if (key.line != 0) {
++                file << ':' << key.line;
++            }
++            file << '\n';
++        }
++        file.flush();
++    }
++
++    std::mutex mutex;
++    std::map<Key, Entry> entries;
++    std::ofstream file;
++    Clock::time_point begin{};
++    Clock::time_point start{};
++    Clock::time_point last_frame{};
++    Clock::duration longest_frame{};
++    u64 num_frames = 0;
++    u32 num_blocks = 0;
++};
++
++/// Measures the time until the end of the scope
++class FrameTimerScope {
++public:
++    explicit FrameTimerScope(const char* name_, bool is_wait_ = true)
++        : name{name_}, is_wait{is_wait_}, active{FrameTimer::IsActive()} {
++        if (active) {
++            start = FrameTimer::Clock::now();
++        }
++    }
++
++    explicit FrameTimerScope(const std::source_location& location)
++        : FrameTimerScope{location.file_name()} {
++        line = static_cast<u32>(location.line());
++    }
++
++    ~FrameTimerScope() {
++        Stop();
++    }
++
++    void Stop() {
++        if (std::exchange(active, false)) {
++            FrameTimer::Instance().Add(name, line, is_wait, FrameTimer::Clock::now() - start);
++        }
++    }
++
++    FrameTimerScope(const FrameTimerScope&) = delete;
++    FrameTimerScope& operator=(const FrameTimerScope&) = delete;
++
++private:
++    const char* name;
++    u32 line = 0;
++    bool is_wait;
++    bool active;
++    FrameTimer::Clock::time_point start{};
++};
++
++} // namespace VideoCommon
 diff --git a/src/video_core/texture_cache/scale_test.h b/src/video_core/texture_cache/scale_test.h
 new file mode 100644
-index 0000000..8890b7d
+index 0000000..c2a6a51
 --- /dev/null
 +++ b/src/video_core/texture_cache/scale_test.h
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,283 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -2073,6 +2505,7 @@ index 0000000..8890b7d
 +    CheckGeometry = 1u << 21,      ///< Compare the inputs of those draws in the game and the GPU
 +    WorkerWaitGeometry = 1u << 22, ///< Wait before those draws in the submission thread instead
 +    WaitLastGeometry = 1u << 23,   ///< Before those draws, only wait for the previous one
++    RecordTimes = 1u << 25,        ///< Record where the time of each frame goes, bit 24 is in thread.cpp
 +};
 +constexpr u32 DEFAULT_SCALE_TESTS =
 +    1u | 4u | 8u | 16u | 32u | 64u | 128u | 256u | 1024u;
