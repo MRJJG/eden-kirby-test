@@ -54,7 +54,8 @@ removed the constant spikes and the large shapes in the game, but small spikes w
 hand and fur. The test program shows the same with the game's smaller fur pieces: hidden draws are not
 enough when other such draws come before them in the same command buffer. Each of these draws now also
 starts its own submission, without waiting for the graphics chip. In the test program neither part is
-enough alone, and both together left no spikes. This is not yet confirmed in the game.
+enough alone, and both together left no spikes. In the game
+some small spikes are still left, so there is a second cause, which `Record spikes.bat` looks for.
 Draws with fewer than 64 vertices, and draws that also write to memory, are not changed.
 
 **Also fixed:** when Eden's upload buffer wrapped around while its start was still in use, a later upload
@@ -65,7 +66,10 @@ could overwrite data the graphics chip was still reading. It is not known if thi
 | `Start Eden.bat` | nothing, for normal play |
 | `Test P - hair alone.bat` | also gives each of those draws its own submission on an idle graphics chip |
 | `Test L - wait before hair.bat` | also stops Eden before each of those draws, slow |
+| `Record spikes.bat` | checks whether each of those draws had the right data, and writes `geometry_check.txt` |
 | `Record geometry.bat` | records what the game gives to those draws and what the graphics chip receives |
+
+`Record spikes.bat` also writes to `%APPDATA%\eden\log`. It does not fix anything.
 
 Close Eden completely before you start another launcher.
 

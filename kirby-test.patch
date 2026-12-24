@@ -592,18 +592,21 @@ index 8f751e7..2a7e1cc 100644
          // Text log + .spv dump. Text log is gated by gpu_log_level != Off; .spv dump
          // is independent and gated only by gpu_log_shader_dumps.
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 0d4135f..67ea731 100644
+index 0d4135f..f36def3 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -6,8 +6,15 @@
+@@ -6,8 +6,18 @@
  
  #include <algorithm>
  #include <array>
 +#include <chrono>
 +#include <cstring>
 +#include <deque>
++#include <limits>
  #include <memory>
  #include <mutex>
++#include <optional>
++#include <span>
 +#include <string>
 +#include <thread>
 +#include <utility>
@@ -611,7 +614,7 @@ index 0d4135f..67ea731 100644
  
  #include <format>
  
-@@ -38,6 +45,7 @@
+@@ -38,6 +48,7 @@
  #include "video_core/renderer_vulkan/vk_texture_cache.h"
  #include "video_core/renderer_vulkan/vk_update_descriptor.h"
  #include "video_core/shader_cache.h"
@@ -619,7 +622,7 @@ index 0d4135f..67ea731 100644
  #include "video_core/texture_cache/texture_cache_base.h"
  #include "video_core/vulkan_common/vulkan_device.h"
  #include "video_core/vulkan_common/vulkan_wrapper.h"
-@@ -177,6 +185,244 @@ DrawParams MakeDrawParams(const Tegra::Engines::Maxwell3D::DrawManager::State& d
+@@ -177,6 +188,559 @@ DrawParams MakeDrawParams(const Tegra::Engines::Maxwell3D::DrawManager::State& d
      return params;
  }
  
@@ -832,6 +835,321 @@ index 0d4135f..67ea731 100644
 +    }
 +}
 +
++/// Temporary: a range of guest memory that a draw reads, and what it had before the draw
++struct GeometryCheckInput {
++    std::string name;
++    GPUVAddr address;
++    std::vector<u8> data;
++    bool is_gpu_modified;
++    VkDeviceSize host_skip; ///< Offset of the range inside of the bound host buffer
++    size_t slot;
++};
++
++struct GeometryCheck {
++    u64 number;
++    u64 tick;
++    u32 count;
++    u32 vertex_program;
++    std::chrono::steady_clock::time_point time;
++    GeometryCheckInput indices;
++    std::vector<GeometryCheckInput> vertices;
++    std::vector<GeometryCheckInput> constants;
++    StagingBufferRef ref;
++    std::vector<VkBufferCopy> regions; ///< Indices, vertices and then the bound uniforms
++};
++std::deque<GeometryCheck> pending_geometry_checks;
++
++VideoCommon::GeometryCheckLog& GetGeometryCheckLog() {
++    static VideoCommon::GeometryCheckLog log;
++    return log;
++}
++
++struct GeometryDifference {
++    size_t num_bytes;
++    size_t first;
++    size_t last;
++};
++
++GeometryDifference CompareGeometry(std::span<const u8> a, std::span<const u8> b) {
++    GeometryDifference result{};
++    const size_t size = (std::min)(a.size(), b.size());
++    if (size == 0 || std::memcmp(a.data(), b.data(), size) == 0) {
++        return result;
++    }
++    for (size_t i = 0; i < size; ++i) {
++        if (a[i] != b[i]) {
++            result.first = result.num_bytes == 0 ? i : result.first;
++            result.last = i;
++            ++result.num_bytes;
++        }
++    }
++    return result;
++}
++
++/// Temporary: reads what the game has in memory for a draw with a geometry shader
++GeometryCheck ReadGeometryCheck(Tegra::Engines::Maxwell3D& maxwell3d,
++                                Tegra::MemoryManager& gpu_memory, BufferCache& buffer_cache,
++                                bool is_indexed) {
++    static constexpr u64 MAX_RANGE = 2ULL << 20;
++    const auto& regs = maxwell3d.regs;
++    const auto& draw_state = maxwell3d.draw_manager.draw_state;
++    const auto& index_buffer = draw_state.index_buffer;
++    const auto read = [&](std::string name, GPUVAddr address, u64 size, VkDeviceSize host_skip,
++                          size_t slot) {
++        GeometryCheckInput input{std::move(name), address, {}, false, host_skip, slot};
++        size = (std::min)(size, MAX_RANGE);
++        if (size != 0 && gpu_memory.IsFullyMappedRange(address, static_cast<size_t>(size))) {
++            input.data.resize(static_cast<size_t>(size));
++            gpu_memory.ReadBlockUnsafe(address, input.data.data(), input.data.size());
++            if (const auto device_addr = gpu_memory.GpuToCpuAddress(address)) {
++                input.is_gpu_modified =
++                    buffer_cache.IsRegionGpuModified(*device_addr, input.data.size());
++            }
++        }
++        return input;
++    };
++
++    GeometryCheck check{};
++    check.time = std::chrono::steady_clock::now();
++    check.count = is_indexed ? index_buffer.count : draw_state.vertex_buffer.count;
++    check.vertex_program = regs.pipelines[1].offset;
++    u64 min_vertex = draw_state.vertex_buffer.first;
++    u64 max_vertex = min_vertex + draw_state.vertex_buffer.count;
++    if (is_indexed) {
++        const size_t index_size = index_buffer.FormatSizeInBytes();
++        check.indices = read("indices", index_buffer.IndexStart(), check.count * index_size, 0, 0);
++        const std::vector<u8>& data = check.indices.data;
++        u32 low = (std::numeric_limits<u32>::max)();
++        u32 high = 0;
++        for (size_t i = 0; i + index_size <= data.size(); i += index_size) {
++            u32 index = 0;
++            std::memcpy(&index, data.data() + i, index_size);
++            if (regs.primitive_restart.enabled == 0 || index != regs.primitive_restart.index) {
++                low = (std::min)(low, index);
++                high = (std::max)(high, index);
++            }
++        }
++        // The base can be negative
++        const s64 base = static_cast<s32>(draw_state.base_index);
++        min_vertex = low <= high ? static_cast<u64>((std::max)(s64{low} + base, s64{0})) : 0;
++        max_vertex = low <= high ? static_cast<u64>((std::max)(s64{high} + base + 1, s64{0})) : 0;
++    }
++    for (size_t i = 0; i < regs.vertex_streams.size(); ++i) {
++        const auto& stream = regs.vertex_streams[i];
++        const u64 stride = stream.stride;
++        if (!stream.IsEnabled() || stride == 0 || regs.vertex_stream_instances.IsInstancingEnabled(i)) {
++            continue;
++        }
++        const GPUVAddr end = regs.vertex_stream_limits[i].Address() + 1;
++        const u64 available = end > stream.Address() ? end - stream.Address() : 0;
++        const u64 first = min_vertex * stride;
++        const u64 last = (std::min)(available, max_vertex * stride);
++        if (first < last) {
++            check.vertices.push_back(read(std::format("vertices {} stride {}", i, stride),
++                                          stream.Address() + first, last - first, first, i));
++        }
++    }
++    for (size_t stage = 0; stage < maxwell3d.state.shader_stages.size(); ++stage) {
++        if (!regs.IsShaderConfigEnabled(stage + 1)) {
++            continue;
++        }
++        const auto& const_buffers = maxwell3d.state.shader_stages[stage].const_buffers;
++        for (size_t i = 0; i < const_buffers.size(); ++i) {
++            const GPUVAddr address = const_buffers[i].address;
++            const bool is_known =
++                std::ranges::any_of(check.constants, [&](const GeometryCheckInput& input) {
++                    return input.address == address && input.data.size() >= const_buffers[i].size;
++                });
++            if (const_buffers[i].enabled && !is_known) {
++                check.constants.push_back(read(std::format("constants {} {}", stage, i), address,
++                                               const_buffers[i].size, 0, 0));
++            }
++        }
++    }
++    return check;
++}
++
++/// Temporary: compares a draw again with the memory of the game, and asks the GPU for its copy
++void SubmitGeometryCheck(GeometryCheck&& check, Scheduler& scheduler,
++                         StagingBufferPool& staging_pool, Tegra::MemoryManager& gpu_memory,
++                         const BoundBuffers& bound) {
++    static constexpr size_t MAX_PENDING = 200;
++    static constexpr VkMemoryBarrier READ_BARRIER{
++        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++        .pNext = nullptr,
++        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
++        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
++    };
++    static constexpr VkMemoryBarrier HOST_BARRIER{
++        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++        .pNext = nullptr,
++        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
++    };
++    VideoCommon::GeometryCheckLog& log = GetGeometryCheckLog();
++    check.number = log.num_checked++;
++
++    std::vector<u8> now;
++    const auto compare_now = [&](const GeometryCheckInput& input) {
++        if (input.data.empty()) {
++            return;
++        }
++        now.resize(input.data.size());
++        gpu_memory.ReadBlockUnsafe(input.address, now.data(), now.size());
++        const GeometryDifference diff = CompareGeometry(input.data, now);
++        if (diff.num_bytes != 0) {
++            ++log.num_changed_while_drawing;
++            log.Line(std::format("CHANGED_WHILE_DRAWING draw {} vs {:x} count {} {} size {} "
++                                 "bytes {} first {} last {}",
++                                 check.number, check.vertex_program, check.count, input.name,
++                                 now.size(), diff.num_bytes, diff.first, diff.last));
++        }
++    };
++    compare_now(check.indices);
++    std::ranges::for_each(check.vertices, compare_now);
++    std::ranges::for_each(check.constants, compare_now);
++
++    if (pending_geometry_checks.size() >= MAX_PENDING) {
++        ++log.num_skipped;
++        return;
++    }
++    std::vector<VkBuffer> buffers;
++    VkDeviceSize total = 0;
++    const auto add = [&](const BoundBuffers::Range& range, VkDeviceSize skip, VkDeviceSize size) {
++        const bool is_valid = range.buffer != VK_NULL_HANDLE && range.size != VK_WHOLE_SIZE &&
++                              range.size > skip && size != 0;
++        size = is_valid ? (std::min)(size, range.size - skip) : 0;
++        buffers.push_back(range.buffer);
++        check.regions.push_back(VkBufferCopy{range.offset + skip, total, size});
++        total += Common::AlignUp(size, 16);
++    };
++    add(bound.index, 0, check.indices.data.size());
++    for (const GeometryCheckInput& input : check.vertices) {
++        add(bound.vertex[input.slot], input.host_skip, input.data.size());
++    }
++    for (const BoundBuffers::Range& range : bound.uniforms) {
++        add(range, 0, range.size);
++    }
++    if (total == 0) {
++        return;
++    }
++    check.ref = staging_pool.Request(static_cast<size_t>(total), MemoryUsage::Download, true);
++    scheduler.RequestOutsideRenderPassOperationContext();
++    scheduler.Record([buffers = std::move(buffers), regions = check.regions, dst = check.ref.buffer,
++                      base = check.ref.offset](vk::CommandBuffer cmdbuf) {
++        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                               0, READ_BARRIER);
++        for (size_t i = 0; i < regions.size(); ++i) {
++            VkBufferCopy region = regions[i];
++            if (region.size != 0) {
++                region.dstOffset += base;
++                cmdbuf.CopyBuffer(buffers[i], dst, region);
++            }
++        }
++        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
++                               HOST_BARRIER);
++    });
++    check.tick = scheduler.CurrentTick();
++    pending_geometry_checks.push_back(std::move(check));
++}
++
++/// Temporary: compares what the GPU had in the draws it has finished. Never waits
++void FinishGeometryChecks(Scheduler& scheduler, StagingBufferPool& staging_pool,
++                          Tegra::MemoryManager& gpu_memory) {
++    static constexpr u32 MAX_SAVED = 60;
++    static constexpr u64 SUMMARY_PERIOD = 500;
++    VideoCommon::GeometryCheckLog& log = GetGeometryCheckLog();
++    std::vector<u8> now;
++    while (!pending_geometry_checks.empty() &&
++           scheduler.IsFree(pending_geometry_checks.front().tick)) {
++        GeometryCheck& check = pending_geometry_checks.front();
++        const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
++                             std::chrono::steady_clock::now() - check.time)
++                             .count();
++        const auto host = [&](size_t index) {
++            const VkBufferCopy& region = check.regions[index];
++            return std::span<const u8>{check.ref.mapped_span}.subspan(
++                static_cast<size_t>(region.dstOffset), static_cast<size_t>(region.size));
++        };
++        const auto report = [&](const GeometryCheckInput& input, std::span<const u8> gpu,
++                                const GeometryDifference& diff) {
++            ++log.num_wrong_on_gpu;
++            log.Line(std::format("WRONG_ON_GPU draw {} vs {:x} count {} {} size {} bytes {} "
++                                 "first {} last {} gpu_modified {}",
++                                 check.number, check.vertex_program, check.count, input.name,
++                                 gpu.size(), diff.num_bytes, diff.first, diff.last,
++                                 input.is_gpu_modified ? 1 : 0));
++            if (log.num_saved < MAX_SAVED) {
++                ++log.num_saved;
++                VideoCommon::GeometryRecorder& recorder = GetGeometryRecorder();
++                recorder.Blob(std::format("check {} game {}", check.number, input.name),
++                              input.data);
++                recorder.Blob(std::format("check {} gpu {}", check.number, input.name), gpu);
++                recorder.Flush();
++            }
++        };
++        const auto check_input = [&](const GeometryCheckInput& input, size_t index) {
++            if (input.data.empty()) {
++                return;
++            }
++            const auto gpu = host(index);
++            if (const auto diff = CompareGeometry(input.data, gpu); diff.num_bytes != 0) {
++                report(input, gpu, diff);
++            }
++            // The game can write to it for another frame, so this is not an error on its own
++            if (!gpu_memory.IsFullyMappedRange(input.address, input.data.size())) {
++                return;
++            }
++            now.resize(input.data.size());
++            gpu_memory.ReadBlockUnsafe(input.address, now.data(), now.size());
++            if (const auto diff = CompareGeometry(input.data, now); diff.num_bytes != 0) {
++                static constexpr u64 MAX_CHANGED_LINES = 5000;
++                if (++log.num_changed_later > MAX_CHANGED_LINES) {
++                    return;
++                }
++                log.Line(std::format("CHANGED_LATER draw {} vs {:x} count {} {} size {} bytes {} "
++                                     "first {} last {} after {} ms",
++                                     check.number, check.vertex_program, check.count, input.name,
++                                     now.size(), diff.num_bytes, diff.first, diff.last, age));
++            }
++        };
++        check_input(check.indices, 0);
++        for (size_t i = 0; i < check.vertices.size(); ++i) {
++            check_input(check.vertices[i], 1 + i);
++        }
++        // The uniforms are not bound with their guest address, one of them has to match
++        for (size_t i = 1 + check.vertices.size(); i < check.regions.size(); ++i) {
++            const auto gpu = host(i);
++            const GeometryCheckInput* closest = nullptr;
++            GeometryDifference closest_diff{};
++            for (const GeometryCheckInput& input : check.constants) {
++                if (gpu.empty() || input.data.size() < gpu.size()) {
++                    continue;
++                }
++                const auto diff = CompareGeometry(input.data, gpu);
++                if (!closest || diff.num_bytes < closest_diff.num_bytes) {
++                    closest = &input;
++                    closest_diff = diff;
++                }
++                if (diff.num_bytes == 0) {
++                    break;
++                }
++            }
++            if (closest && closest_diff.num_bytes != 0) {
++                report(*closest, gpu, closest_diff);
++            }
++        }
++        if (check.number % SUMMARY_PERIOD == 0) {
++            log.Line(std::format("SUMMARY checked {} skipped {} changed_while_drawing {} "
++                                 "changed_later {} wrong_on_gpu {} delay {} ms",
++                                 log.num_checked, log.num_skipped, log.num_changed_while_drawing,
++                                 log.num_changed_later, log.num_wrong_on_gpu, age));
++        }
++        staging_pool.FreeDeferred(check.ref);
++        pending_geometry_checks.pop_front();
++    }
++}
++
 +/// Temporary: separates a draw with a geometry shader from the work next to it
 +void SeparateGeometryDraw(Scheduler& scheduler, bool is_before) {
 +    using VideoCommon::ScaleTest;
@@ -864,7 +1182,7 @@ index 0d4135f..67ea731 100644
  bool SupportsPrimitiveRestart(VkPrimitiveTopology topology) {
      switch (topology) {
      case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
-@@ -235,8 +481,29 @@ RasterizerVulkan::~RasterizerVulkan() {
+@@ -235,8 +799,29 @@ RasterizerVulkan::~RasterizerVulkan() {
      scheduler.Finish();
  }
  
@@ -895,13 +1213,14 @@ index 0d4135f..67ea731 100644
  
      SCOPE_EXIT {
          gpu.TickWork();
-@@ -249,6 +516,35 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+@@ -249,6 +834,43 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
          return;
      }
      std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
 +    texture_cache.SaveTracePictures();
 +    bool save_host_buffers = false;
 +    bool separate_draw = false;
++    std::optional<GeometryCheck> geometry_check;
 +    {
 +        using VideoCommon::ScaleTest;
 +        const auto& draw_regs = maxwell3d->regs;
@@ -927,11 +1246,18 @@ index 0d4135f..67ea731 100644
 +            (has_tessellation && VideoCommon::UseScaleTest(ScaleTest::SkipTessellation))) {
 +            return;
 +        }
++        if (has_geometry && VideoCommon::UseScaleTest(ScaleTest::CheckGeometry)) {
++            FinishGeometryChecks(scheduler, staging_pool, *gpu_memory);
++            if (draw_regs.transform_feedback_enabled == 0) {
++                geometry_check =
++                    ReadGeometryCheck(*maxwell3d, *gpu_memory, buffer_cache, is_indexed);
++            }
++        }
 +    }
      // update engine as channel may be different.
      pipeline->SetEngine(maxwell3d, gpu_memory);
      attribute_handle_pipeline = nullptr;
-@@ -260,15 +556,61 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+@@ -260,15 +882,65 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
              pipeline->SetAttributeHandle(attribute_handle_runs.front().handle);
          }
      }
@@ -950,7 +1276,7 @@ index 0d4135f..67ea731 100644
 +        // Hidden draws are not enough after other geometry shader work in the same command buffer
 +        scheduler.Flush();
 +    }
-+    bound_buffers.save_uniforms = save_host_buffers;
++    bound_buffers.save_uniforms = save_host_buffers || geometry_check.has_value();
 +    const bool is_configured = pipeline->Configure(is_indexed);
 +    bound_buffers.save_uniforms = false;
 +    if (!is_configured) {
@@ -988,13 +1314,17 @@ index 0d4135f..67ea731 100644
 +        SaveGeometryHostBuffers(scheduler, staging_pool, maxwell3d->regs, bound_buffers,
 +                                is_indexed);
 +    }
++    if (geometry_check) {
++        SubmitGeometryCheck(std::move(*geometry_check), scheduler, staging_pool, *gpu_memory,
++                            bound_buffers);
++    }
 +    if (separate_draw) {
 +        SeparateGeometryDraw(scheduler, false);
 +    }
  }
  
  void RasterizerVulkan::CollectAttributeHandleRuns(bool is_indexed) {
-@@ -336,7 +678,10 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
+@@ -336,7 +1008,10 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
      SCOPE_EXIT {
          split_attribute_handles = false;
      };
@@ -1006,7 +1336,7 @@ index 0d4135f..67ea731 100644
          const auto& draw_state = maxwell3d->draw_manager.draw_state;
          const u32 num_instances{instance_count};
          const DrawParams draw_params{MakeDrawParams(draw_state, num_instances, is_indexed)};
-@@ -395,7 +740,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
+@@ -395,7 +1070,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
  void RasterizerVulkan::DrawIndirect() {
      const auto& params = maxwell3d->draw_manager.indirect_state;
      buffer_cache.SetDrawIndirect(&params);
@@ -1015,7 +1345,7 @@ index 0d4135f..67ea731 100644
          const auto indirect_buffer = buffer_cache.GetDrawIndirectBuffer();
          const auto& buffer = indirect_buffer.first;
          const auto& offset = indirect_buffer.second;
-@@ -458,6 +803,7 @@ void RasterizerVulkan::DrawTexture() {
+@@ -458,6 +1133,7 @@ void RasterizerVulkan::DrawTexture() {
      FlushWork();
  
      std::scoped_lock l{texture_cache.mutex};
@@ -1023,7 +1353,7 @@ index 0d4135f..67ea731 100644
      texture_cache.SynchronizeDescriptors(false);
      texture_cache.UpdateRenderTargets(false);
  
-@@ -470,6 +816,8 @@ void RasterizerVulkan::DrawTexture() {
+@@ -470,6 +1146,8 @@ void RasterizerVulkan::DrawTexture() {
      const auto& texture = texture_cache.GetImageView(draw_texture_state.src_texture);
      const auto* framebuffer = texture_cache.GetFramebuffer();
  
@@ -1032,7 +1362,7 @@ index 0d4135f..67ea731 100644
      const bool src_rescaling = texture_cache.IsRescaling() && texture.IsRescaled();
      const bool dst_rescaling = texture_cache.IsRescaling() && framebuffer->IsRescaled();
  
-@@ -538,7 +886,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -538,7 +1216,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
      }
  
      std::scoped_lock lock{texture_cache.mutex};
@@ -1044,7 +1374,7 @@ index 0d4135f..67ea731 100644
      const Framebuffer* const framebuffer = texture_cache.GetFramebuffer();
      const VkExtent2D render_area = framebuffer->RenderArea();
  
-@@ -682,6 +1034,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -682,6 +1364,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          return;
      }
  
@@ -1058,7 +1388,7 @@ index 0d4135f..67ea731 100644
      if (use_stencil && framebuffer->HasAspectStencilBit() && regs.stencil_front_mask != 0xFF &&
          regs.stencil_front_mask != 0) {
          Region2D dst_region = {
-@@ -691,6 +1050,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -691,6 +1380,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          blit_image.ClearDepthStencil(framebuffer, use_depth, regs.clear_depth,
                                       u8(regs.stencil_front_mask), regs.clear_stencil,
                                       regs.stencil_front_func_mask, dst_region);
@@ -1075,7 +1405,7 @@ index 0d4135f..67ea731 100644
      } else if (can_defer_clear) {
          VkClearValue ds_value{};
          ds_value.depthStencil.depth = regs.clear_depth;
-@@ -1328,6 +1697,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
+@@ -1328,6 +2027,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
          float y = static_cast<float>(regs.surface_clip.y);
          float width = (std::max)(1.0f, static_cast<float>(regs.surface_clip.width));
          float height = (std::max)(1.0f, static_cast<float>(regs.surface_clip.height));
@@ -1095,7 +1425,7 @@ index 0d4135f..67ea731 100644
          if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
              y += height;
              height = -height;
-@@ -1380,6 +1762,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
+@@ -1380,6 +2092,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
          if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
              y = regs.surface_clip.height - (y + height);
          }
@@ -1608,10 +1938,10 @@ index 405d135..4ce1fdd 100644
      Scheduler* scheduler{};
 diff --git a/src/video_core/texture_cache/scale_test.h b/src/video_core/texture_cache/scale_test.h
 new file mode 100644
-index 0000000..8362090
+index 0000000..ccfcd3c
 --- /dev/null
 +++ b/src/video_core/texture_cache/scale_test.h
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,280 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -1653,6 +1983,7 @@ index 0000000..8362090
 +    WaitBeforeGeometry = 1u << 18, ///< Only wait for the GPU before those draws
 +    SleepGeometry = 1u << 19,      ///< Only pause this thread before those draws
 +    WaitWorkerGeometry = 1u << 20, ///< Submit before those draws, wait for the driver call only
++    CheckGeometry = 1u << 21,      ///< Compare the inputs of those draws in the game and the GPU
 +};
 +constexpr u32 DEFAULT_SCALE_TESTS =
 +    1u | 4u | 8u | 16u | 32u | 64u | 128u | 256u | 1024u;
@@ -1825,6 +2156,38 @@ index 0000000..8362090
 +    std::unordered_map<u64, u32> seen;
 +    u32 num_draws = 0;
 +    u64 num_bytes = 0;
++};
++
++/// Writes the result of comparing the inputs of draws to eden/log/geometry_check.txt.
++/// Only used with the buffer cache locked.
++class GeometryCheckLog {
++public:
++    void Line(const std::string& text) {
++        static constexpr u32 MAX_LINES = 20000;
++        if (num_lines >= MAX_LINES) {
++            return;
++        }
++        ++num_lines;
++        if (!file.is_open()) {
++            const char* const app_data = std::getenv("APPDATA");
++            file.open((app_data ? std::string{app_data} + "/eden/log/" : std::string{}) +
++                          "geometry_check.txt",
++                      std::ios::out | std::ios::trunc);
++        }
++        file << text << '\n';
++        file.flush();
++    }
++
++    u64 num_checked = 0;
++    u64 num_skipped = 0;
++    u64 num_changed_while_drawing = 0;
++    u64 num_changed_later = 0;
++    u64 num_wrong_on_gpu = 0;
++    u32 num_saved = 0;
++
++private:
++    std::ofstream file;
++    u32 num_lines = 0;
 +};
 +
 +/// Appends the code given to the driver to eden/log/geometry_shaders_<mask>.bin.
