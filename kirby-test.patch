@@ -268,6 +268,49 @@ index cb31a57..fa770bf 100644
      }
  
  private:
+diff --git a/src/video_core/fence_manager.h b/src/video_core/fence_manager.h
+index a824f59..f6a5e11 100644
+--- a/src/video_core/fence_manager.h
++++ b/src/video_core/fence_manager.h
+@@ -20,6 +20,7 @@
+ #include "video_core/host1x/host1x.h"
+ #include "video_core/host1x/syncpoint_manager.h"
+ #include "video_core/rasterizer_interface.h"
++#include "video_core/texture_cache/frame_timer.h"
+ 
+ import common.thread;
+ import common.types;
+@@ -234,12 +235,14 @@ private:
+ 
+     bool ShouldWait() const {
+         std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"fences hold both caches (1)", false};
+         return texture_cache.ShouldWaitAsyncFlushes() || buffer_cache.ShouldWaitAsyncFlushes() ||
+                query_cache.ShouldWaitAsyncFlushes();
+     }
+ 
+     bool ShouldFlush() const {
+         std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"fences hold both caches (2)", false};
+         return texture_cache.HasUncommittedFlushes() || buffer_cache.HasUncommittedFlushes() ||
+                query_cache.HasUncommittedFlushes();
+     }
+@@ -247,6 +250,7 @@ private:
+     void PopAsyncFlushes() {
+         {
+             std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
++            VideoCommon::FrameTimerScope hold{"fences hold both caches (3)", false};
+             texture_cache.PopAsyncFlushes();
+             buffer_cache.PopAsyncFlushes();
+         }
+@@ -256,6 +260,7 @@ private:
+     void CommitAsyncFlushes() {
+         {
+             std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
++            VideoCommon::FrameTimerScope hold{"fences hold both caches (4)", false};
+             texture_cache.CommitAsyncFlushes();
+             buffer_cache.CommitAsyncFlushes();
+         }
 diff --git a/src/video_core/gpu_thread.cpp b/src/video_core/gpu_thread.cpp
 index e748b30..512bedd 100644
 --- a/src/video_core/gpu_thread.cpp
@@ -600,18 +643,19 @@ index 6117798..f3e42b2 100644
      buffer_cache.UnbindComputeTextureBuffers();
      size_t index{};
 diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-index daf474b..c8dd662 100644
+index daf474b..75f906a 100644
 --- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 +++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-@@ -24,6 +24,7 @@
+@@ -24,6 +24,8 @@
  #include "video_core/renderer_vulkan/vk_texture_cache.h"
  #include "video_core/renderer_vulkan/vk_update_descriptor.h"
  #include "video_core/shader_notify.h"
++#include "video_core/texture_cache/frame_timer.h"
 +#include "video_core/texture_cache/scale_test.h"
  #include "video_core/texture_cache/texture_cache.h"
  #include "video_core/vulkan_common/vulkan_device.h"
  #include "video_core/gpu_logging/gpu_logging.h"
-@@ -44,7 +45,7 @@ namespace {
+@@ -44,7 +46,7 @@ namespace {
  using boost::container::small_vector;
  using boost::container::static_vector;
  using Shader::ImageBufferDescriptor;
@@ -620,10 +664,26 @@ index daf474b..c8dd662 100644
  using Shader::Backend::SPIRV::RESCALING_LAYOUT_DOWN_FACTOR_OFFSET;
  using Shader::Backend::SPIRV::RESCALING_LAYOUT_WORDS_OFFSET;
  using Tegra::Texture::TexturePair;
-@@ -546,6 +547,26 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
-     buffer_cache.UpdateGraphicsBuffers(is_indexed);
-     buffer_cache.BindHostGeometryBuffers(is_indexed);
+@@ -479,7 +481,9 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
+     }
+     ASSERT(views.size() == num_image_elements);
+     ASSERT(samplers.size() == num_textures);
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::ReadHandles);
+     texture_cache.FillImageViews(std::span(views.data(), views.size()), false, Spec::has_images);
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::Textures);
  
+     VideoCommon::ImageViewInOut* texture_buffer_it{views.data()};
+     const auto bind_stage_info{[&](size_t stage) LAMBDA_FORCEINLINE {
+@@ -543,8 +547,33 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
+         scheduler.RequestOutsideRenderPassOperationContext();
+     }
+ 
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::TextureBuffers);
+     buffer_cache.UpdateGraphicsBuffers(is_indexed);
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::UpdateBuffers);
+     buffer_cache.BindHostGeometryBuffers(is_indexed);
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::BindBuffers);
++
 +    // Preparing the render targets can change the scale of the sampled images and the other way
 +    // around. The views and scales pushed below have to be the final ones.
 +    const bool retry_targets = VideoCommon::UseScaleTest(VideoCommon::ScaleTest::RetryTargets);
@@ -644,14 +704,16 @@ index daf474b..c8dd662 100644
 +        }
 +    }
 +
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::Targets);
+ 
      guest_descriptor_queue.Acquire(scheduler, num_descriptor_entries, uses_descriptor_buffer);
  
-     RescalingPushConstant rescaling;
-@@ -582,9 +603,17 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
+@@ -582,13 +611,26 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
          buffer_cache.runtime.PostCopyBarrier();
          buffer_cache.any_buffer_uploaded = false;
      }
 -    texture_cache.UpdateRenderTargets(false);
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::Descriptors);
 +    if (!retry_targets) {
 +        const u64 scale_serial = texture_cache.ScaleSerial();
 +        texture_cache.UpdateRenderTargets(false);
@@ -659,14 +721,23 @@ index daf474b..c8dd662 100644
 +            LOG_INFO(Render_Vulkan, "[scale] images changed scale after binding them (not fixed)");
 +        }
 +    }
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::Targets);
      texture_cache.CheckFeedbackLoop(std::span<const VideoCommon::ImageViewInOut>{views.data(),
                                                                                   views.size()});
 +    texture_cache.TraceDraw(render_area.uses_render_area ? "draw (window coordinates)" : "draw",
 +                            std::span(views.data(), views.size()), true);
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::Feedback);
      if (IsBuilt() && !pipeline) {
          return false;
      }
-@@ -634,7 +663,9 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
+-    return ConfigureDraw(rescaling, render_area);
++    const bool is_drawable = ConfigureDraw(rescaling, render_area);
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::ConfigureDraw);
++    return is_drawable;
+ }
+ 
+ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
+@@ -634,7 +676,9 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
          });
      }
      const bool is_rescaling{texture_cache.IsRescaling()};
@@ -677,7 +748,7 @@ index daf474b..c8dd662 100644
      const bool bind_pipeline{scheduler.UpdateGraphicsPipeline(this)};
      const bool bind_descriptor_buffer{
          descriptor_set_layout && uses_descriptor_buffer &&
-@@ -686,7 +717,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
+@@ -686,7 +730,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
          }
          if (uses_render_area) {
              cmdbuf.PushConstants(*pipeline_layout, VK_SHADER_STAGE_ALL_GRAPHICS,
@@ -752,7 +823,7 @@ index 37a41fe..2e3e1e6 100644
      free_cv.wait(lock, [this] { return !free_queue.empty(); });
  
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 0d4135f..a2c888c 100644
+index 0d4135f..190affd 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -6,8 +6,18 @@
@@ -1342,7 +1413,7 @@ index 0d4135f..a2c888c 100644
  bool SupportsPrimitiveRestart(VkPrimitiveTopology topology) {
      switch (topology) {
      case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
-@@ -235,12 +799,34 @@ RasterizerVulkan::~RasterizerVulkan() {
+@@ -235,12 +799,35 @@ RasterizerVulkan::~RasterizerVulkan() {
      scheduler.Finish();
  }
  
@@ -1375,16 +1446,19 @@ index 0d4135f..a2c888c 100644
          gpu.TickWork();
      };
 +    VideoCommon::FrameTimerScope draw_timer{"draws", false};
++    const VideoCommon::DrawStepsScope draw_steps;
      FlushWork();
      gpu_memory->FlushCaching();
  
-@@ -248,7 +834,46 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+@@ -248,7 +835,48 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
      if (!pipeline) {
          return;
      }
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::FindPipeline);
 +    VideoCommon::FrameTimerScope lock_timer{"cache locks held by other threads"};
      std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
 +    lock_timer.Stop();
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::Locks);
 +    texture_cache.SaveTracePictures();
 +    bool save_host_buffers = false;
 +    bool separate_draw = false;
@@ -1425,7 +1499,7 @@ index 0d4135f..a2c888c 100644
      // update engine as channel may be different.
      pipeline->SetEngine(maxwell3d, gpu_memory);
      attribute_handle_pipeline = nullptr;
-@@ -260,15 +885,82 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+@@ -260,15 +888,88 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
              pipeline->SetAttributeHandle(attribute_handle_runs.front().handle);
          }
      }
@@ -1440,6 +1514,7 @@ index 0d4135f..a2c888c 100644
 +        SeparateGeometryDraw(scheduler, true);
 +    }
 +    const u32 num_hidden_draws = NumHiddenGeometryDraws(*pipeline, num_vertices);
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::Checks);
 +    if (num_hidden_draws != 0 && !separate_draw) {
 +        // Hidden draws are not enough while the GPU is still busy with earlier work, even when the
 +        // draw has its own submission. Start the draw once the GPU has finished.
@@ -1458,6 +1533,9 @@ index 0d4135f..a2c888c 100644
 +            }
 +        }
 +    }
++    if (num_hidden_draws != 0) {
++        VideoCommon::EndDrawStep(VideoCommon::DrawStep::FirstSetup);
++    }
 +    bound_buffers.save_uniforms = save_host_buffers || geometry_check.has_value();
 +    const bool is_configured = pipeline->Configure(is_indexed);
 +    bound_buffers.save_uniforms = false;
@@ -1466,10 +1544,12 @@ index 0d4135f..a2c888c 100644
 +    }
  
      UpdateDynamicStates();
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::DynamicState);
  
      query_cache.NotifySegment(true);
      HandleTransformFeedback();
      query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, maxwell3d->regs.zpass_pixel_count_enable);
++    VideoCommon::EndDrawStep(VideoCommon::DrawStep::Queries);
 +    if (maxwell3d->regs.IsShaderConfigEnabled(Maxwell::ShaderType::Geometry)) {
 +        if (num_hidden_draws != 0 || separate_draw) {
 +            scheduler.NotifyGeometryShader();
@@ -1509,7 +1589,7 @@ index 0d4135f..a2c888c 100644
  }
  
  void RasterizerVulkan::CollectAttributeHandleRuns(bool is_indexed) {
-@@ -336,7 +1028,10 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
+@@ -336,7 +1037,10 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
      SCOPE_EXIT {
          split_attribute_handles = false;
      };
@@ -1521,7 +1601,7 @@ index 0d4135f..a2c888c 100644
          const auto& draw_state = maxwell3d->draw_manager.draw_state;
          const u32 num_instances{instance_count};
          const DrawParams draw_params{MakeDrawParams(draw_state, num_instances, is_indexed)};
-@@ -395,7 +1090,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
+@@ -395,7 +1099,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
  void RasterizerVulkan::DrawIndirect() {
      const auto& params = maxwell3d->draw_manager.indirect_state;
      buffer_cache.SetDrawIndirect(&params);
@@ -1530,7 +1610,7 @@ index 0d4135f..a2c888c 100644
          const auto indirect_buffer = buffer_cache.GetDrawIndirectBuffer();
          const auto& buffer = indirect_buffer.first;
          const auto& offset = indirect_buffer.second;
-@@ -458,6 +1153,7 @@ void RasterizerVulkan::DrawTexture() {
+@@ -458,6 +1162,7 @@ void RasterizerVulkan::DrawTexture() {
      FlushWork();
  
      std::scoped_lock l{texture_cache.mutex};
@@ -1538,7 +1618,7 @@ index 0d4135f..a2c888c 100644
      texture_cache.SynchronizeDescriptors(false);
      texture_cache.UpdateRenderTargets(false);
  
-@@ -470,6 +1166,8 @@ void RasterizerVulkan::DrawTexture() {
+@@ -470,6 +1175,8 @@ void RasterizerVulkan::DrawTexture() {
      const auto& texture = texture_cache.GetImageView(draw_texture_state.src_texture);
      const auto* framebuffer = texture_cache.GetFramebuffer();
  
@@ -1547,7 +1627,7 @@ index 0d4135f..a2c888c 100644
      const bool src_rescaling = texture_cache.IsRescaling() && texture.IsRescaled();
      const bool dst_rescaling = texture_cache.IsRescaling() && framebuffer->IsRescaled();
  
-@@ -538,7 +1236,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -538,7 +1245,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
      }
  
      std::scoped_lock lock{texture_cache.mutex};
@@ -1559,7 +1639,7 @@ index 0d4135f..a2c888c 100644
      const Framebuffer* const framebuffer = texture_cache.GetFramebuffer();
      const VkExtent2D render_area = framebuffer->RenderArea();
  
-@@ -682,6 +1384,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -682,6 +1393,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          return;
      }
  
@@ -1573,7 +1653,7 @@ index 0d4135f..a2c888c 100644
      if (use_stencil && framebuffer->HasAspectStencilBit() && regs.stencil_front_mask != 0xFF &&
          regs.stencil_front_mask != 0) {
          Region2D dst_region = {
-@@ -691,6 +1400,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -691,6 +1409,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          blit_image.ClearDepthStencil(framebuffer, use_depth, regs.clear_depth,
                                       u8(regs.stencil_front_mask), regs.clear_stencil,
                                       regs.stencil_front_func_mask, dst_region);
@@ -1590,7 +1670,121 @@ index 0d4135f..a2c888c 100644
      } else if (can_defer_clear) {
          VkClearValue ds_value{};
          ds_value.depthStencil.depth = regs.clear_depth;
-@@ -1328,6 +2047,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
+@@ -816,10 +1544,12 @@ void RasterizerVulkan::FlushRegion(DAddr addr, u64 size, VideoCommon::CacheType
+     }
+     if (True(which & VideoCommon::CacheType::TextureCache)) {
+         std::scoped_lock lock{texture_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"FlushRegion holds the texture cache", false};
+         texture_cache.DownloadMemory(addr, size);
+     }
+     if ((True(which & VideoCommon::CacheType::BufferCache))) {
+         std::scoped_lock lock{buffer_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"FlushRegion holds the buffer cache", false};
+         buffer_cache.DownloadMemory(addr, size);
+     }
+     if ((True(which & VideoCommon::CacheType::QueryCache))) {
+@@ -830,6 +1560,7 @@ void RasterizerVulkan::FlushRegion(DAddr addr, u64 size, VideoCommon::CacheType
+ bool RasterizerVulkan::MustFlushRegion(DAddr addr, u64 size, VideoCommon::CacheType which) {
+     if ((True(which & VideoCommon::CacheType::BufferCache))) {
+         std::scoped_lock lock{buffer_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"MustFlushRegion holds the buffer cache", false};
+         if (buffer_cache.IsRegionGpuModified(addr, size)) {
+             return true;
+         }
+@@ -839,6 +1570,7 @@ bool RasterizerVulkan::MustFlushRegion(DAddr addr, u64 size, VideoCommon::CacheT
+     }
+     if (True(which & VideoCommon::CacheType::TextureCache)) {
+         std::scoped_lock lock{texture_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"MustFlushRegion holds the texture cache", false};
+         return texture_cache.IsRegionGpuModified(addr, size);
+     }
+     return false;
+@@ -847,6 +1579,7 @@ bool RasterizerVulkan::MustFlushRegion(DAddr addr, u64 size, VideoCommon::CacheT
+ VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64 size) {
+     {
+         std::scoped_lock lock{texture_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"GetFlushArea holds the texture cache", false};
+         auto area = texture_cache.GetFlushArea(addr, size);
+         if (area) {
+             return *area;
+@@ -866,10 +1599,12 @@ void RasterizerVulkan::InvalidateRegion(DAddr addr, u64 size, VideoCommon::Cache
+     }
+     if (True(which & VideoCommon::CacheType::TextureCache)) {
+         std::scoped_lock lock{texture_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"InvalidateRegion holds the texture cache", false};
+         texture_cache.WriteMemory(addr, size);
+     }
+     if ((True(which & VideoCommon::CacheType::BufferCache))) {
+         std::scoped_lock lock{buffer_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"InvalidateRegion holds the buffer cache", false};
+         buffer_cache.WriteMemory(addr, size);
+     }
+     if ((True(which & VideoCommon::CacheType::QueryCache))) {
+@@ -883,12 +1618,14 @@ void RasterizerVulkan::InvalidateRegion(DAddr addr, u64 size, VideoCommon::Cache
+ void RasterizerVulkan::InnerInvalidation(std::span<const std::pair<DAddr, std::size_t>> sequences) {
+     {
+         std::scoped_lock lock{texture_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"InnerInvalidation holds the texture cache", false};
+         for (const auto& [addr, size] : sequences) {
+             texture_cache.WriteMemory(addr, size);
+         }
+     }
+     {
+         std::scoped_lock lock{buffer_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"InnerInvalidation holds the buffer cache", false};
+         for (const auto& [addr, size] : sequences) {
+             buffer_cache.WriteMemory(addr, size);
+         }
+@@ -905,12 +1642,14 @@ bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
+     DEBUG_ASSERT(addr != 0 || size != 0);
+     {
+         std::scoped_lock lock{buffer_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"OnCPUWrite holds the buffer cache", false};
+         if (buffer_cache.OnCPUWrite(addr, size)) {
+             return true;
+         }
+     }
+     {
+         std::scoped_lock lock{texture_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"OnCPUWrite holds the texture cache", false};
+         texture_cache.WriteMemory(addr, size);
+     }
+     pipeline_cache.InvalidateRegion(addr, size);
+@@ -924,10 +1663,12 @@ void RasterizerVulkan::OnCacheInvalidation(DAddr addr, u64 size) {
+ 
+     {
+         std::scoped_lock lock{texture_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"OnCacheInvalidation holds the texture cache", false};
+         texture_cache.WriteMemory(addr, size);
+     }
+     {
+         std::scoped_lock lock{buffer_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"OnCacheInvalidation holds the buffer cache", false};
+         buffer_cache.WriteMemory(addr, size);
+     }
+     pipeline_cache.InvalidateRegion(addr, size);
+@@ -940,10 +1681,12 @@ void RasterizerVulkan::InvalidateGPUCache() {
+ void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {
+     {
+         std::scoped_lock lock{texture_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"UnmapMemory holds the texture cache", false};
+         texture_cache.UnmapMemory(addr, size);
+     }
+     {
+         std::scoped_lock lock{buffer_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"UnmapMemory holds the buffer cache", false};
+         buffer_cache.WriteMemory(addr, size);
+     }
+     pipeline_cache.OnCacheInvalidation(addr, size);
+@@ -952,6 +1695,7 @@ void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {
+ void RasterizerVulkan::ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) {
+     {
+         std::scoped_lock lock{texture_cache.mutex};
++        VideoCommon::FrameTimerScope hold{"ModifyGPUMemory holds the texture cache", false};
+         texture_cache.UnmapGPUMemory(as_id, addr, size);
+     }
+     buffer_cache.UnmapGPUMemory(as_id, addr, size);
+@@ -1328,6 +2072,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
          float y = static_cast<float>(regs.surface_clip.y);
          float width = (std::max)(1.0f, static_cast<float>(regs.surface_clip.width));
          float height = (std::max)(1.0f, static_cast<float>(regs.surface_clip.height));
@@ -1610,7 +1804,7 @@ index 0d4135f..a2c888c 100644
          if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
              y += height;
              height = -height;
-@@ -1380,6 +2112,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
+@@ -1380,6 +2137,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
          if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
              y = regs.surface_clip.height - (y + height);
          }
@@ -2253,16 +2447,17 @@ index 405d135..fd3f1e2 100644
      Scheduler* scheduler{};
 diff --git a/src/video_core/texture_cache/frame_timer.h b/src/video_core/texture_cache/frame_timer.h
 new file mode 100644
-index 0000000..b90bae8
+index 0000000..8083794
 --- /dev/null
 +++ b/src/video_core/texture_cache/frame_timer.h
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,303 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
 +#pragma once
 +
 +#include <algorithm>
++#include <array>
 +#include <chrono>
 +#include <compare>
 +#include <cstdio>
@@ -2272,6 +2467,7 @@ index 0000000..b90bae8
 +#include <mutex>
 +#include <source_location>
 +#include <string>
++#include <string_view>
 +#include <utility>
 +#include <vector>
 +
@@ -2280,6 +2476,46 @@ index 0000000..b90bae8
 +import common.types;
 +
 +namespace VideoCommon {
++
++/// Steps of preparing a draw, in order
++enum class DrawStep : u32 {
++    FindPipeline,
++    Locks,
++    Checks,
++    FirstSetup,
++    ReadHandles,
++    Textures,
++    TextureBuffers,
++    UpdateBuffers,
++    BindBuffers,
++    Targets,
++    Descriptors,
++    Feedback,
++    ConfigureDraw,
++    DynamicState,
++    Queries,
++    Draw,
++    Count,
++};
++
++inline constexpr std::array<const char*, static_cast<size_t>(DrawStep::Count)> DRAW_STEP_NAMES{
++    "find the pipeline",
++    "wait for the cache locks",
++    "checks before the setup",
++    "extra setup and wait for fur",
++    "read texture handles and samplers",
++    "look up textures",
++    "bind texture buffers",
++    "find and upload buffers",
++    "bind vertex and index buffers",
++    "prepare render targets",
++    "bind uniforms, storage and textures",
++    "check if a target is read",
++    "record pipeline and descriptors",
++    "update dynamic state",
++    "queries",
++    "record the draw",
++};
 +
 +/// Temporary: writes where the time of each frame goes to eden/log/frame_times.txt.
 +/// Only active with ScaleTest::RecordTimes.
@@ -2318,13 +2554,37 @@ index 0000000..b90bae8
 +        entry.longest = std::max(entry.longest, time);
 +    }
 +
-+    /// Called once per frame shown
++    /// Time stamps between the steps of a draw. Only used by the GPU thread, so there is no lock.
++    void StartDraw() {
++        in_draw = true;
++        last_step = Clock::now();
++    }
++
++    void EndDraw() {
++        in_draw = false;
++    }
++
++    /// Everything since the last step belongs to this one
++    void EndStep(DrawStep step) {
++        if (!in_draw) {
++            return;
++        }
++        const auto now = Clock::now();
++        Entry& entry = steps[static_cast<size_t>(step)];
++        ++entry.count;
++        entry.time += now - last_step;
++        entry.longest = std::max(entry.longest, now - last_step);
++        last_step = now;
++    }
++
++    /// Called once per frame shown, by the GPU thread
 +    void EndFrame() {
 +        std::scoped_lock lock{mutex};
 +        const auto now = Clock::now();
 +        if (num_frames == 0 && start == Clock::time_point{}) {
 +            start = last_frame = now;
 +            entries.clear();
++            steps = {};
 +            return;
 +        }
 +        longest_frame = std::max(longest_frame, now - last_frame);
@@ -2333,6 +2593,7 @@ index 0000000..b90bae8
 +        if (now - start >= std::chrono::seconds{5}) {
 +            Write(now);
 +            entries.clear();
++            steps = {};
 +            num_frames = 0;
 +            longest_frame = {};
 +            start = now;
@@ -2343,7 +2604,7 @@ index 0000000..b90bae8
 +    struct Key {
 +        bool other_thread;
 +        bool is_work;
-+        std::string name;
++        std::string_view name; ///< Always points to a literal
 +        u32 line;
 +        auto operator<=>(const Key&) const = default;
 +    };
@@ -2404,11 +2665,25 @@ index 0000000..b90bae8
 +            }
 +            file << '\n';
 +        }
++        for (size_t i = 0; i < steps.size(); ++i) {
++            const Entry& entry = steps[i];
++            if (entry.count == 0) {
++                continue;
++            }
++            std::snprintf(text, sizeof(text),
++                          "    step  %8.3f ms/frame %8.2f times/frame longest %7.2f ms  %s\n",
++                          Ms(entry.time) / frames, static_cast<double>(entry.count) / frames,
++                          Ms(entry.longest), DRAW_STEP_NAMES[i]);
++            file << text;
++        }
 +        file.flush();
 +    }
 +
 +    std::mutex mutex;
 +    std::map<Key, Entry> entries;
++    std::array<Entry, static_cast<size_t>(DrawStep::Count)> steps{};
++    Clock::time_point last_step{};
++    bool in_draw = false;
 +    std::ofstream file;
 +    Clock::time_point begin{};
 +    Clock::time_point start{};
@@ -2452,6 +2727,30 @@ index 0000000..b90bae8
 +    bool is_wait;
 +    bool active;
 +    FrameTimer::Clock::time_point start{};
++};
++
++inline void EndDrawStep(DrawStep step) {
++    if (FrameTimer::IsActive()) {
++        FrameTimer::Instance().EndStep(step);
++    }
++}
++
++/// Allows steps to be measured until the end of the scope
++class DrawStepsScope {
++public:
++    DrawStepsScope() {
++        if (FrameTimer::IsActive()) {
++            FrameTimer::Instance().StartDraw();
++        }
++    }
++    ~DrawStepsScope() {
++        EndDrawStep(DrawStep::Draw);
++        if (FrameTimer::IsActive()) {
++            FrameTimer::Instance().EndDraw();
++        }
++    }
++    DrawStepsScope(const DrawStepsScope&) = delete;
++    DrawStepsScope& operator=(const DrawStepsScope&) = delete;
 +};
 +
 +} // namespace VideoCommon

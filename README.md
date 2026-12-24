@@ -55,8 +55,9 @@ hand and fur. `Record spikes.bat` showed that the graphics chip had the right da
 spikes were visible. Waiting for the graphics chip before each of these draws removed the spikes in an
 earlier test, so Eden now does that. This costs some speed. Spikes were still seen once with it, so this is
 not a complete fix yet. Cheaper waits left more spikes and were removed from the launchers.
-Draws with fewer than 64 vertices, and draws that also write to memory, are not changed. `Test L` also
-waits before those.
+The first version did not wait before draws with fewer than 64 vertices or draws that also write to memory,
+and quick spikes were still seen. No spikes were seen in one run that waited before those too, so
+`Start Eden.bat` now does that.
 
 **Also fixed:** when Eden's upload buffer wrapped around while its start was still in use, a later upload
 could overwrite data the graphics chip was still reading. It is not known if this caused a visible error.
@@ -76,8 +77,8 @@ to about 3% of a processor thread, and the game felt a bit faster. The speed was
 | Launcher | What it changes |
 | --- | --- |
 | `Start Eden.bat` | nothing, for normal play |
-| `Record timing.bat` | like `Start Eden.bat`, and writes where the time of each frame goes to `frame_times.txt` |
-| `Test L - wait for all.bat` | waits before every draw with a geometry shader, also the tiny ones |
+| `Record timing.bat` | like `Start Eden.bat`, and writes where the time of each frame goes to `frame_times.txt`, now with each step of preparing a draw and which code holds the cache locks |
+| `Faster - may show spikes.bat` | the earlier behavior: does not wait before the tiny draws |
 | `Record spikes.bat` | checks whether each of those draws had the right data, and writes `geometry_check.txt` |
 
 Both recording launchers write to `%APPDATA%\eden\log`. They do not fix anything.
