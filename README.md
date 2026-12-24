@@ -53,17 +53,30 @@ until at least 8192 hidden vertices are drawn. Anything left over then belongs t
 removed the constant spikes and the large shapes in the game, but small spikes were left near the ghost's
 hand and fur. `Record spikes.bat` showed that the graphics chip had the right data for those draws while
 spikes were visible. Waiting for the graphics chip before each of these draws removed the spikes in an
-earlier test, so Eden now does that. This costs some speed, and the test launchers try cheaper waits.
-Draws with fewer than 64 vertices, and draws that also write to memory, are not changed.
+earlier test, so Eden now does that. This costs some speed. Spikes were still seen once with it, so this is
+not a complete fix yet. Cheaper waits left more spikes and were removed from the launchers.
+Draws with fewer than 64 vertices, and draws that also write to memory, are not changed. `Test L` also
+waits before those.
 
 **Also fixed:** when Eden's upload buffer wrapped around while its start was still in use, a later upload
 could overwrite data the graphics chip was still reading. It is not known if this caused a visible error.
 
+## Timer that keeps a processor thread busy (being tested)
+
+**Problem:** on Intel processors with the UMWAIT instruction, Eden's timer thread used about 95% of one
+processor thread all the time, because it waits with that instruction and Windows cannot use the thread
+for anything else.
+
+**Change:** the timer now sleeps between its events, as Eden already does on processors without the
+instruction. Events can be up to about a millisecond late. It is not known yet how much speed this gives.
+
+**Also:** Eden's threads now have names in this kind of build, so tools can show which one is busy.
+
 | Launcher | What it changes |
 | --- | --- |
 | `Start Eden.bat` | nothing, for normal play |
-| `Test Q - background wait.bat` | waits in the thread that submits work, so the rest of Eden can go on |
-| `Test R - short wait.bat` | only waits until the previous draw of this kind is done |
+| `Test S - old timer.bat` | uses the old timer wait, to compare the speed |
+| `Test L - wait for all.bat` | waits before every draw with a geometry shader, also the tiny ones |
 | `Record spikes.bat` | checks whether each of those draws had the right data, and writes `geometry_check.txt` |
 
 `Record spikes.bat` also writes to `%APPDATA%\eden\log`. It does not fix anything.

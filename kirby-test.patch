@@ -1,3 +1,69 @@
+diff --git a/src/common/thread/thread.cpp b/src/common/thread/thread.cpp
+index c467608..a212c2d 100644
+--- a/src/common/thread/thread.cpp
++++ b/src/common/thread/thread.cpp
+@@ -8,6 +8,7 @@
+ module;
+ 
+ #include <chrono>
++#include <cstdlib>
+ #include <limits>
+ #include <string>
+ #include <thread>
+@@ -522,9 +523,10 @@ void SetCurrentThreadPriority(ThreadPriority new_priority) {
+ }
+ 
+ void SetCurrentThreadName(const char* name) {
+-#ifdef _MSC_VER
++#ifdef _WIN32
+     // Sets the debugger-visible name of the current thread.
+-    if (auto pf = (decltype(&SetThreadDescription))(void*)GetProcAddress(GetModuleHandle(TEXT("KernelBase.dll")), "SetThreadDescription"); pf)
++    using SetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
++    if (auto pf = (SetThreadDescriptionFn)(void*)GetProcAddress(GetModuleHandle(TEXT("KernelBase.dll")), "SetThreadDescription"); pf)
+         pf(GetCurrentThread(), UTF8ToUTF16W(name).data()); // Windows 10+
+     else
+         ; // No-op
+@@ -547,11 +549,6 @@ void SetCurrentThreadName(const char* name) {
+         buf[len] = '\0';
+         pthread_setname_np(pthread_self(), buf);
+     }
+-#elif defined(_WIN32)
+-    // MinGW with the POSIX threading model does not support pthread_setname_np
+-    // See for reference
+-    // https://gitlab.freedesktop.org/mesa/mesa/-/blame/main/src/util/u_thread.c?ref_type=heads#L75
+-    (void)name;
+ #else
+     pthread_setname_np(pthread_self(), name);
+ #endif
+@@ -648,6 +645,19 @@ void PollThreadPolicies() {
+ }
+ 
+ #ifdef ARCHITECTURE_x86_64
++#ifdef _WIN32
++/// UMWAIT keeps the logical processor for the whole wait, and Windows cannot run anything else on it.
++/// The host timer waits nearly all the time, so with few cores this takes one from the game.
++/// Bit 24 of EDEN_SCALE_TEST brings UMWAIT back to compare both.
++static bool UseUserModeWait() {
++    static const bool use = [] {
++        const char* const value = std::getenv("EDEN_SCALE_TEST");
++        return value && (std::strtoul(value, nullptr, 10) & (1ul << 24)) != 0;
++    }();
++    return use;
++}
++#endif
++
+ // On Linux and UNIX systems, a futex would nominally be used to cover the costs
+ // the idea is that it's intuitivelly cheaper to use a direct instruction as opposed to a full futex call
+ // the underlying libc++ implementation uses pthread_cond_timedwait which MAY invoke a futex
+@@ -696,7 +706,7 @@ bool Event::WaitFor(const std::chrono::nanoseconds time) {
+             if (is_set.compare_exchange_weak(expected, false, std::memory_order_release))
+                 return true;
+         }
+-    } else if (caps.waitpkg) {
++    } else if (caps.waitpkg && UseUserModeWait()) {
+         // #UD If CPUID.7.0:ECX.WAITPKG[bit 5]=0.
+         while (true) {
+             _umonitor(std::addressof(is_set));
 diff --git a/src/shader_recompiler/backend/spirv/emit_spirv.cpp b/src/shader_recompiler/backend/spirv/emit_spirv.cpp
 index 890bad2..e4bba68 100644
 --- a/src/shader_recompiler/backend/spirv/emit_spirv.cpp
