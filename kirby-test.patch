@@ -592,7 +592,7 @@ index 8f751e7..2a7e1cc 100644
          // Text log + .spv dump. Text log is gated by gpu_log_level != Off; .spv dump
          // is independent and gated only by gpu_log_shader_dumps.
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 0d4135f..4f850cd 100644
+index 0d4135f..67ea731 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -6,8 +6,15 @@
@@ -864,16 +864,38 @@ index 0d4135f..4f850cd 100644
  bool SupportsPrimitiveRestart(VkPrimitiveTopology topology) {
      switch (topology) {
      case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
-@@ -236,7 +482,7 @@ RasterizerVulkan::~RasterizerVulkan() {
+@@ -235,8 +481,29 @@ RasterizerVulkan::~RasterizerVulkan() {
+     scheduler.Finish();
  }
  
++u32 RasterizerVulkan::NumHiddenGeometryDraws(const GraphicsPipeline& pipeline,
++                                             u32 num_vertices) const {
++    // Very small draws were never affected. The size of an indirect draw is not known here.
++    static constexpr u32 MIN_VERTICES = 64;
++    static constexpr u32 NUM_HIDDEN_VERTICES = 8192;
++    static constexpr u32 NUM_HIDDEN_INDIRECT_DRAWS = 4;
++    if (device.GetDriverID() != VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS ||
++        !maxwell3d->regs.IsShaderConfigEnabled(Maxwell::ShaderType::Geometry) ||
++        maxwell3d->regs.transform_feedback_enabled != 0 || attribute_handle_runs.size() > 1 ||
++        pipeline.WritesStorage()) {
++        return 0;
++    }
++    if (num_vertices == 0) {
++        return NUM_HIDDEN_INDIRECT_DRAWS;
++    }
++    if (num_vertices < MIN_VERTICES) {
++        return 0;
++    }
++    return (NUM_HIDDEN_VERTICES + num_vertices - 1) / num_vertices;
++}
++
  template <typename Func>
 -void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
 +void RasterizerVulkan::PrepareDraw(bool is_indexed, u32 num_vertices, Func&& draw_func) {
  
      SCOPE_EXIT {
          gpu.TickWork();
-@@ -249,6 +495,35 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+@@ -249,6 +516,35 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
          return;
      }
      std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
@@ -909,7 +931,7 @@ index 0d4135f..4f850cd 100644
      // update engine as channel may be different.
      pipeline->SetEngine(maxwell3d, gpu_memory);
      attribute_handle_pipeline = nullptr;
-@@ -260,15 +535,67 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+@@ -260,15 +556,61 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
              pipeline->SetAttributeHandle(attribute_handle_runs.front().handle);
          }
      }
@@ -922,6 +944,11 @@ index 0d4135f..4f850cd 100644
 +            return;
 +        }
 +        SeparateGeometryDraw(scheduler, true);
++    }
++    const u32 num_hidden_draws = NumHiddenGeometryDraws(*pipeline, num_vertices);
++    if (num_hidden_draws != 0 && !separate_draw) {
++        // Hidden draws are not enough after other geometry shader work in the same command buffer
++        scheduler.Flush();
 +    }
 +    bound_buffers.save_uniforms = save_host_buffers;
 +    const bool is_configured = pipeline->Configure(is_indexed);
@@ -937,23 +964,12 @@ index 0d4135f..4f850cd 100644
      query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, maxwell3d->regs.zpass_pixel_count_enable);
 +    if (maxwell3d->regs.IsShaderConfigEnabled(Maxwell::ShaderType::Geometry)) {
 +        scheduler.NotifyGeometryShader();
-+        // Very small draws were never affected. The size of an indirect draw is not known here.
-+        static constexpr u32 MIN_VERTICES = 64;
-+        static constexpr u32 NUM_HIDDEN_VERTICES = 8192;
-+        static constexpr u32 NUM_HIDDEN_INDIRECT_DRAWS = 4;
-+        u32 num_hidden_draws = 0;
-+        if (num_vertices == 0) {
-+            num_hidden_draws = NUM_HIDDEN_INDIRECT_DRAWS;
-+        } else if (num_vertices >= MIN_VERTICES) {
-+            num_hidden_draws = (NUM_HIDDEN_VERTICES + num_vertices - 1) / num_vertices;
-+        }
-+        if (device.GetDriverID() == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS &&
-+            maxwell3d->regs.transform_feedback_enabled == 0 && num_hidden_draws != 0 &&
-+            attribute_handle_runs.size() <= 1 && !pipeline->WritesStorage()) {
++        if (num_hidden_draws != 0) {
 +            // On Intel's Windows driver, a draw with a geometry shader can use vertices left over
 +            // from the previous one, and barriers do not prevent it. Draw it with an empty
 +            // scissor first, so what is left over belongs to the same draw. This has to be
 +            // repeated for small draws, vertices up to about the 3000th were seen going wrong.
++            // The draw also has its own submission, which was started above.
 +            scheduler.Record([this](vk::CommandBuffer cmdbuf) {
 +                const u32 num_scissors =
 +                    std::min<u32>(device.GetMaxViewports(), Maxwell::NumViewports);
@@ -978,7 +994,7 @@ index 0d4135f..4f850cd 100644
  }
  
  void RasterizerVulkan::CollectAttributeHandleRuns(bool is_indexed) {
-@@ -336,7 +663,10 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
+@@ -336,7 +678,10 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
      SCOPE_EXIT {
          split_attribute_handles = false;
      };
@@ -990,7 +1006,7 @@ index 0d4135f..4f850cd 100644
          const auto& draw_state = maxwell3d->draw_manager.draw_state;
          const u32 num_instances{instance_count};
          const DrawParams draw_params{MakeDrawParams(draw_state, num_instances, is_indexed)};
-@@ -395,7 +725,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
+@@ -395,7 +740,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
  void RasterizerVulkan::DrawIndirect() {
      const auto& params = maxwell3d->draw_manager.indirect_state;
      buffer_cache.SetDrawIndirect(&params);
@@ -999,7 +1015,7 @@ index 0d4135f..4f850cd 100644
          const auto indirect_buffer = buffer_cache.GetDrawIndirectBuffer();
          const auto& buffer = indirect_buffer.first;
          const auto& offset = indirect_buffer.second;
-@@ -458,6 +788,7 @@ void RasterizerVulkan::DrawTexture() {
+@@ -458,6 +803,7 @@ void RasterizerVulkan::DrawTexture() {
      FlushWork();
  
      std::scoped_lock l{texture_cache.mutex};
@@ -1007,7 +1023,7 @@ index 0d4135f..4f850cd 100644
      texture_cache.SynchronizeDescriptors(false);
      texture_cache.UpdateRenderTargets(false);
  
-@@ -470,6 +801,8 @@ void RasterizerVulkan::DrawTexture() {
+@@ -470,6 +816,8 @@ void RasterizerVulkan::DrawTexture() {
      const auto& texture = texture_cache.GetImageView(draw_texture_state.src_texture);
      const auto* framebuffer = texture_cache.GetFramebuffer();
  
@@ -1016,7 +1032,7 @@ index 0d4135f..4f850cd 100644
      const bool src_rescaling = texture_cache.IsRescaling() && texture.IsRescaled();
      const bool dst_rescaling = texture_cache.IsRescaling() && framebuffer->IsRescaled();
  
-@@ -538,7 +871,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -538,7 +886,11 @@ void RasterizerVulkan::Clear(u32 layer_count) {
      }
  
      std::scoped_lock lock{texture_cache.mutex};
@@ -1028,7 +1044,7 @@ index 0d4135f..4f850cd 100644
      const Framebuffer* const framebuffer = texture_cache.GetFramebuffer();
      const VkExtent2D render_area = framebuffer->RenderArea();
  
-@@ -682,6 +1019,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -682,6 +1034,13 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          return;
      }
  
@@ -1042,7 +1058,7 @@ index 0d4135f..4f850cd 100644
      if (use_stencil && framebuffer->HasAspectStencilBit() && regs.stencil_front_mask != 0xFF &&
          regs.stencil_front_mask != 0) {
          Region2D dst_region = {
-@@ -691,6 +1035,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
+@@ -691,6 +1050,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
          blit_image.ClearDepthStencil(framebuffer, use_depth, regs.clear_depth,
                                       u8(regs.stencil_front_mask), regs.clear_stencil,
                                       regs.stencil_front_func_mask, dst_region);
@@ -1059,7 +1075,7 @@ index 0d4135f..4f850cd 100644
      } else if (can_defer_clear) {
          VkClearValue ds_value{};
          ds_value.depthStencil.depth = regs.clear_depth;
-@@ -1328,6 +1682,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
+@@ -1328,6 +1697,19 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
          float y = static_cast<float>(regs.surface_clip.y);
          float width = (std::max)(1.0f, static_cast<float>(regs.surface_clip.width));
          float height = (std::max)(1.0f, static_cast<float>(regs.surface_clip.height));
@@ -1079,7 +1095,7 @@ index 0d4135f..4f850cd 100644
          if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
              y += height;
              height = -height;
-@@ -1380,6 +1747,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
+@@ -1380,6 +1762,14 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
          if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
              y = regs.surface_clip.height - (y + height);
          }
@@ -1095,12 +1111,17 @@ index 0d4135f..4f850cd 100644
          scissor.offset.x = static_cast<int32_t>(x);
          scissor.offset.y = static_cast<int32_t>(y);
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
-index 8ff202a..937cef0 100644
+index 8ff202a..16594ef 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.h
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
-@@ -149,7 +149,7 @@ private:
+@@ -148,8 +148,12 @@ private:
+ 
      static constexpr VkDeviceSize DEFAULT_BUFFER_SIZE = 4 * sizeof(float);
  
++    /// Number of hidden copies a draw needs on Intel's Windows driver, zero when it is not affected
++    [[nodiscard]] u32 NumHiddenGeometryDraws(const GraphicsPipeline& pipeline,
++                                             u32 num_vertices) const;
++
      template <typename Func>
 -    void PrepareDraw(bool is_indexed, Func&&);
 +    void PrepareDraw(bool is_indexed, u32 num_vertices, Func&&);
